@@ -93,7 +93,12 @@ def test_transcribes_preprocessed_wav_and_removes_it(
     monkeypatch.setattr(asr_pipeline, "convert_audio_to_pcm_wav", lambda path: wav_path)
     monkeypatch.setattr(asr_pipeline, "_load_model", lambda: FakeModel())
 
-    segments = asr_pipeline.transcribe_audio(tmp_path / "interview.mp3")
+    progress: list[tuple[int, str]] = []
+    segments = asr_pipeline.transcribe_audio(
+        tmp_path / "interview.mp3",
+        lambda percentage, message: progress.append((percentage, message)),
+    )
 
     assert segments[0].text == "已预处理"
     assert not wav_path.exists()
+    assert [percentage for percentage, _ in progress] == [10, 35, 55, 90]

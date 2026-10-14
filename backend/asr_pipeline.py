@@ -2,10 +2,12 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 from backend.audio_utils import convert_audio_to_pcm_wav
 from backend.schemas import TranscriptSegment
+
+ProgressCallback = Callable[[int, str], None]
 
 
 @lru_cache(maxsize=1)
@@ -70,10 +72,22 @@ def _segments_from_result(result: Any) -> list[TranscriptSegment]:
     return segments
 
 
-def transcribe_audio(audio_path: str | Path) -> list[TranscriptSegment]:
+def transcribe_audio(
+    audio_path: str | Path,
+    progress_callback: ProgressCallback | None = None,
+) -> list[TranscriptSegment]:
+    if progress_callback:
+        progress_callback(10, "正在使用 FFmpeg 预处理音频")
     preprocessed_path = convert_audio_to_pcm_wav(audio_path)
     try:
-        result = _load_model().generate(input=str(preprocessed_path), return_spk_res=True)
+        if progress_callback:
+            progress_callback(35, "音频已转换为 16 kHz 单声道 PCM，正在准备本地 CPU 模型")
+        model = _load_model()
+        if progress_callback:
+            progress_callback(55, "正在进行语音识别与说话人分离")
+        result = model.generate(input=str(preprocessed_path), return_spk_res=True)
+        if progress_callback:
+            progress_callback(90, "正在整理带时间戳的转录结果")
         return _segments_from_result(result)
     finally:
         preprocessed_path.unlink(missing_ok=True)

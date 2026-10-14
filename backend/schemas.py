@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -42,3 +44,20 @@ class RCMPreview(BaseModel):
 
 class TranscriptResponse(BaseModel):
     segments: list[TranscriptSegment]
+
+
+class TranscriptCorrectionRequest(BaseModel):
+    segments: list[TranscriptSegment] = Field(min_length=1)
+
+
+class TranscriptCorrectionResponse(BaseModel):
+    segments: list[TranscriptSegment]
+
+
+class TranscriptionJobResponse(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed"]
+    progress: int = Field(ge=0, le=100)
+    message: str
+    segments: list[TranscriptSegment] | None = None
+    error: str | None = None

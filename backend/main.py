@@ -1,14 +1,18 @@
+import asyncio
 import json
 import logging
 import math
 import os
 import tempfile
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import ValidationError
 
@@ -20,16 +24,99 @@ from backend.llm_analyzer import (
     analyze_rcm,
 )
 from backend.rcm_workbook import export_workpaper, read_rcm_objectives
-from backend.schemas import RCMPreview, RCMRootAnalysis, TranscriptResponse
+from backend.transcript_correction import correct_transcript
+from backend.schemas import (
+    RCMPreview,
+    RCMRootAnalysis,
+    TranscriptCorrectionRequest,
+    TranscriptCorrectionResponse,
+    TranscriptResponse,
+    TranscriptionJobResponse,
+    TranscriptSegment,
+)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger(__name__)
 
 MAX_AUDIO_BYTES = 500 * 1024 * 1024
 MAX_WORKBOOK_BYTES = 50 * 1024 * 1024
+MAX_STORED_TRANSCRIPTION_JOBS = 100
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a"}
 
 app = FastAPI(title="Audit Interview Assistant", version="0.1.0")
+
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+@dataclass
+class _TranscriptionJob:
+    response: TranscriptionJobResponse
+    events: list[dict[str, object]] = field(default_factory=list)
+
+
+_transcription_jobs: dict[str, _TranscriptionJob] = {}
+_transcription_tasks: dict[str, asyncio.Task[None]] = {}
+_asr_semaphore = asyncio.Semaphore(1)
+
+
+def _publish_job_event(job_id: str, response: TranscriptionJobResponse) -> None:
+    job = _transcription_jobs.get(job_id)
+    if job is None:
+        return
+    job.response = response
+    job.events.append(response.model_dump(mode="json"))
+
+
+async def _run_transcription_job(job_id: str, audio_path: Path) -> None:
+    job = _transcription_jobs[job_id]
+    _publish_job_event(
+        job_id,
+        job.response.model_copy(
+            update={"status": "running", "progress": 5, "message": "正在启动转录任务"}
+        ),
+    )
+    event_loop = asyncio.get_running_loop()
+
+    def report_progress(progress: int, message: str) -> None:
+        event_loop.call_soon_threadsafe(
+            _publish_job_event,
+            job_id,
+            TranscriptionJobResponse(
+                job_id=job_id,
+                status="running",
+                progress=progress,
+                message=message,
+            ),
+        )
+
+    try:
+        async with _asr_semaphore:
+            segments = await run_in_threadpool(transcribe_audio, audio_path, report_progress)
+        _publish_job_event(
+            job_id,
+            TranscriptionJobResponse(
+                job_id=job_id,
+                status="completed",
+                progress=100,
+                message="转录完成",
+                segments=segments,
+            ),
+        )
+    except Exception as exc:
+        logger.exception("Transcription job %s failed.", job_id)
+        _publish_job_event(
+            job_id,
+            TranscriptionJobResponse(
+                job_id=job_id,
+                status="failed",
+                progress=job.response.progress,
+                message="转录失败",
+                error=str(exc),
+            ),
+        )
+    finally:
+        audio_path.unlink(missing_ok=True)
+        _transcription_tasks.pop(job_id, None)
 
 
 async def _read_upload(upload: UploadFile, maximum_bytes: int) -> bytes:
@@ -77,6 +164,94 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/jobs/transcription", response_model=TranscriptionJobResponse, status_code=202)
+async def start_transcription_job(
+    file: Annotated[UploadFile, File()],
+) -> TranscriptionJobResponse:
+    audio_path = await _save_audio_upload(file)
+    for old_job_id, old_job in list(_transcription_jobs.items()):
+        if len(_transcription_jobs) < MAX_STORED_TRANSCRIPTION_JOBS:
+            break
+        if old_job.response.status in {"completed", "failed"}:
+            _transcription_jobs.pop(old_job_id, None)
+            _transcription_tasks.pop(old_job_id, None)
+    if len(_transcription_jobs) >= MAX_STORED_TRANSCRIPTION_JOBS:
+        audio_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=503,
+            detail="Too many transcription jobs are running. Wait for one to finish and retry.",
+        )
+    job_id = uuid.uuid4().hex
+    response = TranscriptionJobResponse(
+        job_id=job_id,
+        status="queued",
+        progress=0,
+        message="已接收音频，等待转录",
+    )
+    _transcription_jobs[job_id] = _TranscriptionJob(
+        response=response,
+        events=[response.model_dump(mode="json")],
+    )
+    _transcription_tasks[job_id] = asyncio.create_task(
+        _run_transcription_job(job_id, audio_path)
+    )
+    return response
+
+
+@app.get("/jobs/{job_id}", response_model=TranscriptionJobResponse)
+async def get_transcription_job(job_id: str) -> TranscriptionJobResponse:
+    job = _transcription_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Transcription job was not found.")
+    return job.response
+
+
+@app.get("/jobs/{job_id}/events")
+async def transcription_job_events(job_id: str) -> StreamingResponse:
+    if job_id not in _transcription_jobs:
+        raise HTTPException(status_code=404, detail="Transcription job was not found.")
+
+    async def stream_events():
+        event_index = 0
+        last_heartbeat = asyncio.get_running_loop().time()
+        while True:
+            job = _transcription_jobs.get(job_id)
+            if job is None:
+                return
+            while event_index < len(job.events):
+                event = job.events[event_index]
+                event_index += 1
+                yield f"event: progress\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if job.response.status in {"completed", "failed"}:
+                return
+            await asyncio.sleep(0.25)
+            now = asyncio.get_running_loop().time()
+            if now - last_heartbeat >= 15:
+                yield ": keep-alive\n\n"
+                last_heartbeat = now
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=FRONTEND_DIST / "assets"), name="frontend-assets")
+
+
+@app.get("/")
+async def frontend_index() -> FileResponse:
+    index_path = FRONTEND_DIST / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend assets are not built. Run `npm run build` in the frontend directory.",
+        )
+    return FileResponse(index_path)
+
+
 @app.post("/rcm/preview", response_model=RCMPreview)
 async def preview_rcm(file: Annotated[UploadFile, File()]) -> RCMPreview:
     content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
@@ -99,6 +274,18 @@ async def transcribe(file: Annotated[UploadFile, File()]) -> TranscriptResponse:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         audio_path.unlink(missing_ok=True)
+
+
+@app.post("/transcript/correct", response_model=TranscriptCorrectionResponse)
+async def correct_transcript_endpoint(
+    request: Annotated[TranscriptCorrectionRequest, Body()],
+) -> TranscriptCorrectionResponse:
+    try:
+        return await run_in_threadpool(correct_transcript, request.segments)
+    except LLMConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except LLMAnalysisError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/audio/segment")

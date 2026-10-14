@@ -1,5 +1,6 @@
 import asyncio
 from io import BytesIO
+import json
 
 import httpx
 import pytest
@@ -7,6 +8,7 @@ from openpyxl import Workbook
 
 from backend import main
 from backend.main import app
+from backend.schemas import TranscriptCorrectionResponse, TranscriptSegment
 
 
 async def _request(method: str, path: str, **kwargs) -> httpx.Response:
@@ -30,6 +32,138 @@ def test_health_endpoint() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_transcription_job_publishes_sse_progress_and_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_transcribe(audio_path, progress_callback=None):
+        assert audio_path.is_file()
+        assert progress_callback is not None
+        progress_callback(55, "正在进行语音识别与说话人分离")
+        return [
+            TranscriptSegment(
+                start=0,
+                end=1.25,
+                speaker_id="Speaker 0",
+                text="转录结果",
+            )
+        ]
+
+    monkeypatch.setattr(main, "transcribe_audio", fake_transcribe)
+    main._transcription_jobs.clear()
+
+    async def run_job_flow() -> tuple[httpx.Response, httpx.Response]:
+        submitted = await _request(
+            "POST",
+            "/jobs/transcription",
+            files={"file": ("interview.wav", b"audio data", "audio/wav")},
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()["job_id"]
+        status = await _request("GET", f"/jobs/{job_id}")
+        for _ in range(100):
+            if status.json()["status"] in {"completed", "failed"}:
+                break
+            await asyncio.sleep(0.01)
+            status = await _request("GET", f"/jobs/{job_id}")
+        events = await _request("GET", f"/jobs/{job_id}/events")
+        return status, events
+
+    status, events = asyncio.run(run_job_flow())
+
+    assert status.status_code == 200
+    assert status.json()["status"] == "completed"
+    assert status.json()["progress"] == 100
+    assert status.json()["segments"][0]["text"] == "转录结果"
+    payloads = [
+        json.loads(line.removeprefix("data: "))
+        for line in events.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [payload["status"] for payload in payloads] == [
+        "queued",
+        "running",
+        "running",
+        "completed",
+    ]
+    assert any(payload["progress"] == 55 for payload in payloads)
+    main._transcription_jobs.clear()
+
+
+def test_transcription_job_exposes_failure_without_reporting_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_transcription(*args, **kwargs):
+        raise RuntimeError("模型不可用")
+
+    monkeypatch.setattr(main, "transcribe_audio", fail_transcription)
+    main._transcription_jobs.clear()
+
+    async def run_job_flow() -> httpx.Response:
+        submitted = await _request(
+            "POST",
+            "/jobs/transcription",
+            files={"file": ("interview.wav", b"audio data", "audio/wav")},
+        )
+        job_id = submitted.json()["job_id"]
+        status = await _request("GET", f"/jobs/{job_id}")
+        for _ in range(100):
+            if status.json()["status"] == "failed":
+                break
+            await asyncio.sleep(0.01)
+            status = await _request("GET", f"/jobs/{job_id}")
+        return status
+
+    status = asyncio.run(run_job_flow())
+
+    assert status.json()["status"] == "failed"
+    assert status.json()["error"] == "模型不可用"
+    main._transcription_jobs.clear()
+
+
+def test_transcription_job_rejects_unknown_id() -> None:
+    response = asyncio.run(_request("GET", "/jobs/missing"))
+
+    assert response.status_code == 404
+
+
+def test_transcript_correction_endpoint_returns_corrected_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        main,
+        "correct_transcript",
+        lambda segments: TranscriptCorrectionResponse(
+            segments=[
+                TranscriptSegment(
+                    start=0,
+                    end=1,
+                    speaker_id="Speaker 0",
+                    text="已校对文本",
+                )
+            ]
+        ),
+    )
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/transcript/correct",
+            json={
+                "segments": [
+                    {
+                        "start": 0,
+                        "end": 1,
+                        "speaker_id": "Speaker 0",
+                        "text": "原始文本",
+                    }
+                ]
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    assert response.json()["segments"][0]["text"] == "已校对文本"
 
 
 def test_rcm_preview_endpoint() -> None:

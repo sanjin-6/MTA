@@ -1,0 +1,143 @@
+import type {
+  RCMObjective,
+  RCMRootAnalysis,
+  TranscriptionJob,
+  TranscriptSegment,
+  TranscriptResponse,
+} from "./types";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init);
+  if (!response.ok) {
+    let message = `请求失败（HTTP ${response.status}）`;
+    try {
+      const payload: unknown = await response.json();
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "detail" in payload &&
+        typeof payload.detail === "string"
+      ) {
+        message = payload.detail;
+      }
+    } catch {
+      // Keep the HTTP status message when the response is not JSON.
+    }
+    throw new Error(message);
+  }
+  return (await response.json()) as T;
+}
+
+export function previewRCM(file: File): Promise<{ objectives: RCMObjective[] }> {
+  const body = new FormData();
+  body.append("file", file);
+  return request("/rcm/preview", { method: "POST", body });
+}
+
+export function correctTranscript(
+  segments: TranscriptSegment[],
+): Promise<TranscriptResponse> {
+  return request("/transcript/correct", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ segments }),
+  });
+}
+
+export async function transcribeWithProgress(
+  file: File,
+  onProgress: (job: TranscriptionJob) => void,
+): Promise<TranscriptResponse> {
+  const body = new FormData();
+  body.append("file", file);
+  const job = await request<TranscriptionJob>("/jobs/transcription", {
+    method: "POST",
+    body,
+  });
+
+  return new Promise((resolve, reject) => {
+    const events = new EventSource(`/jobs/${encodeURIComponent(job.job_id)}/events`);
+    let settled = false;
+    const finish = (callback: () => void) => {
+      if (settled) return;
+      settled = true;
+      events.close();
+      callback();
+    };
+
+    events.addEventListener("progress", (event: MessageEvent<string>) => {
+      const update = JSON.parse(event.data) as TranscriptionJob;
+      onProgress(update);
+      if (update.status === "completed") {
+        finish(() => resolve({ segments: update.segments ?? [] }));
+      } else if (update.status === "failed") {
+        finish(() => reject(new Error(update.error || update.message)));
+      }
+    });
+
+    events.onerror = () => {
+      if (settled) return;
+      events.close();
+      void request<TranscriptionJob>(`/jobs/${encodeURIComponent(job.job_id)}`)
+        .then((latest) => {
+          onProgress(latest);
+          if (latest.status === "completed") {
+            finish(() => resolve({ segments: latest.segments ?? [] }));
+          } else {
+            finish(() =>
+              reject(new Error(latest.error || "与转录进度服务的连接中断，请重试。")),
+            );
+          }
+        })
+        .catch((error: unknown) => {
+          finish(() =>
+            reject(error instanceof Error ? error : new Error("读取转录任务状态失败。")),
+          );
+        });
+    };
+  });
+}
+
+export function analyzeRCM(
+  file: File,
+  transcript: string,
+): Promise<RCMRootAnalysis> {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("transcript", transcript);
+  return request("/analyze", { method: "POST", body });
+}
+
+export async function exportWorkpaper(
+  file: File,
+  analysis: RCMRootAnalysis,
+): Promise<void> {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("analysis", JSON.stringify(analysis));
+  const response = await fetch("/export", { method: "POST", body });
+  if (!response.ok) {
+    let message = `底稿导出失败（HTTP ${response.status}）`;
+    try {
+      const payload: unknown = await response.json();
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "detail" in payload &&
+        typeof payload.detail === "string"
+      ) {
+        message = payload.detail;
+      }
+    } catch {
+      // Keep the HTTP status message when the response is not JSON.
+    }
+    throw new Error(message);
+  }
+
+  const downloadUrl = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = downloadUrl;
+  link.download = "audit_workpaper.xlsx";
+  link.click();
+  URL.revokeObjectURL(downloadUrl);
+}
