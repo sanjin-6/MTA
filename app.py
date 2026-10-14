@@ -6,6 +6,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
+from backend.workflow import analysis_fingerprint
+
 API_URL = os.getenv("AUDIT_API_URL", "http://127.0.0.1:8000").rstrip("/")
 
 st.set_page_config(page_title="内控审计访谈助手", page_icon="🎙️", layout="wide")
@@ -29,11 +31,17 @@ if st.session_state.get("active_rcm_identity") != rcm_identity:
     st.session_state.active_rcm_identity = rcm_identity
     st.session_state.rcm_objectives = []
     st.session_state.analysis_results = None
+    st.session_state.analysis_fingerprint = None
+    st.session_state.export_fingerprint = None
+    st.session_state.export_data = None
 if st.session_state.get("active_audio_identity") != audio_identity:
     st.session_state.active_audio_identity = audio_identity
     st.session_state.transcript_segments = None
     st.session_state.edited_transcript_rows = None
     st.session_state.analysis_results = None
+    st.session_state.analysis_fingerprint = None
+    st.session_state.export_fingerprint = None
+    st.session_state.export_data = None
 
 
 def _api_error(response: requests.Response) -> str:
@@ -68,6 +76,9 @@ with st.sidebar:
             if response.ok:
                 st.session_state.rcm_objectives = response.json()["objectives"]
                 st.session_state.analysis_results = None
+                st.session_state.analysis_fingerprint = None
+                st.session_state.export_fingerprint = None
+                st.session_state.export_data = None
                 st.success(f"已读取 {len(st.session_state.rcm_objectives)} 个控制目标。")
             else:
                 st.error(_api_error(response))
@@ -88,6 +99,9 @@ with tabs[0]:
             if response.ok:
                 st.session_state.transcript_segments = response.json()["segments"]
                 st.session_state.analysis_results = None
+                st.session_state.analysis_fingerprint = None
+                st.session_state.export_fingerprint = None
+                st.session_state.export_data = None
             else:
                 st.error(_api_error(response))
         except requests.RequestException as exc:
@@ -132,6 +146,19 @@ with tabs[0]:
         )
         st.caption("可直接编辑说话人名称和逐字稿内容；时间戳用于审计引用。")
         st.session_state.edited_transcript_rows = edited.to_dict(orient="records")
+        current_fingerprint = analysis_fingerprint(
+            rcm_identity,
+            st.session_state.edited_transcript_rows,
+        )
+        if (
+            st.session_state.get("analysis_results")
+            and st.session_state.get("analysis_fingerprint") != current_fingerprint
+        ):
+            st.session_state.analysis_results = None
+            st.session_state.analysis_fingerprint = None
+            st.session_state.export_fingerprint = None
+            st.session_state.export_data = None
+            st.warning("逐字稿已修改，之前的 RCM 分析结果已清除，请重新分析。")
         if audio_file is not None and st.session_state.edited_transcript_rows:
             play_options = [
                 f"{_timestamp(row['start'])} · {row['speaker']} · {row['text'][:60]}"
@@ -204,6 +231,9 @@ with tabs[1]:
             )
             if response.ok:
                 st.session_state.analysis_results = response.json()["results"]
+                st.session_state.analysis_fingerprint = current_fingerprint
+                st.session_state.export_fingerprint = None
+                st.session_state.export_data = None
             else:
                 st.error(_api_error(response))
         except requests.RequestException as exc:
@@ -231,22 +261,32 @@ with tabs[2]:
     if rcm_file is None or not results:
         st.info("完成 RCM 分析后，可在此下载已回填的 Excel 底稿。")
     else:
-        try:
-            response = requests.post(
-                f"{API_URL}/export",
-                files={"file": (rcm_file.name, rcm_file.getvalue(), rcm_file.type)},
-                data={"analysis": json.dumps({"results": results}, ensure_ascii=False)},
-                timeout=60 * 2,
-            )
-            if response.ok:
-                st.download_button(
-                    "下载更新后的 RCM 审计底稿（Excel）",
-                    data=response.content,
-                    file_name="audit_workpaper.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
+        if st.button("生成更新后的 RCM 审计底稿"):
+            try:
+                response = requests.post(
+                    f"{API_URL}/export",
+                    files={"file": (rcm_file.name, rcm_file.getvalue(), rcm_file.type)},
+                    data={"analysis": json.dumps({"results": results}, ensure_ascii=False)},
+                    timeout=60 * 2,
                 )
-            else:
-                st.error(_api_error(response))
-        except requests.RequestException as exc:
-            st.error(f"无法生成审计底稿：{exc}")
+                if response.ok:
+                    st.session_state.export_data = response.content
+                    st.session_state.export_fingerprint = st.session_state.get(
+                        "analysis_fingerprint"
+                    )
+                else:
+                    st.error(_api_error(response))
+            except requests.RequestException as exc:
+                st.error(f"无法生成审计底稿：{exc}")
+        if (
+            st.session_state.get("export_data")
+            and st.session_state.get("export_fingerprint")
+            == st.session_state.get("analysis_fingerprint")
+        ):
+            st.download_button(
+                "下载更新后的 RCM 审计底稿（Excel）",
+                data=st.session_state.export_data,
+                file_name="audit_workpaper.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+            )
