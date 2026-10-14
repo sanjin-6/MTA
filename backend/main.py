@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -7,12 +8,12 @@ from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import ValidationError
-from starlette.background import BackgroundTask
 
 from backend.asr_pipeline import transcribe_audio
+from backend.audio_utils import extract_audio_segment
 from backend.llm_analyzer import (
     LLMAnalysisError,
     LLMConfigurationError,
@@ -96,6 +97,26 @@ async def transcribe(file: Annotated[UploadFile, File()]) -> TranscriptResponse:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     finally:
         audio_path.unlink(missing_ok=True)
+
+
+@app.post("/audio/segment")
+async def audio_segment(
+    file: Annotated[UploadFile, File()],
+    start: Annotated[float, Form(ge=0)],
+    end: Annotated[float, Form(gt=0)],
+) -> Response:
+    if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        raise HTTPException(status_code=422, detail="Segment end must be greater than its start.")
+    audio_path = await _save_audio_upload(file)
+    try:
+        segment = await run_in_threadpool(extract_audio_segment, audio_path, start, end)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        audio_path.unlink(missing_ok=True)
+    return Response(content=segment, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/analyze", response_model=RCMRootAnalysis)

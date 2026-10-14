@@ -139,13 +139,31 @@ with tabs[0]:
             ]
             selected_index = st.selectbox("跳转到访谈片段", range(len(play_options)),
                                           format_func=lambda index: play_options[index])
-            st.audio(
-                audio_file.getvalue(),
-                format=audio_file.type,
-                start_time=st.session_state.edited_transcript_rows[selected_index]["start"],
+            selected_row = st.session_state.edited_transcript_rows[selected_index]
+            clip_identity = (
+                audio_identity,
+                round(float(selected_row["start"]), 3),
+                round(float(selected_row["end"]), 3),
             )
+            if st.button("播放选中访谈片段"):
+                try:
+                    response = requests.post(
+                        f"{API_URL}/audio/segment",
+                        files={"file": (audio_file.name, audio_file.getvalue(), audio_file.type)},
+                        data={"start": clip_identity[1], "end": clip_identity[2]},
+                        timeout=60 * 2,
+                    )
+                    if response.ok:
+                        st.session_state.audio_clip_identity = clip_identity
+                        st.session_state.audio_clip_data = response.content
+                    else:
+                        st.error(_api_error(response))
+                except requests.RequestException as exc:
+                    st.error(f"无法提取访谈片段：{exc}")
+            if st.session_state.get("audio_clip_identity") == clip_identity:
+                st.audio(st.session_state.audio_clip_data, format="audio/wav")
     else:
-        st.info("请先上传录音并开始转写。首次使用会在本机下载并加载语音模型。")
+        st.info("请先上传录音并开始转写。语音模型从本地目录加载。")
 
 with tabs[1]:
     st.subheader("RCM 智能对齐与缺陷识别")

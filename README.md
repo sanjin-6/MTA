@@ -3,7 +3,7 @@
 基于 Streamlit、FastAPI、FunASR、OpenAI Structured Outputs 与 openpyxl 的内控审计访谈工作流：
 
 1. 上传 MP3/WAV/M4A 录音与 `.xlsx` RCM 工作簿。
-2. 本地 FunASR 进行语音识别和说话人分离，支持全局重命名及逐字稿校对。
+2. 本地 FunASR 进行语音识别和说话人分离，支持全局重命名、逐字稿校对及提取播放选中的访谈音频片段。
 3. 通过 GPT-4o 对照控制目标生成走访记录、控制频率、控制差距、缺陷及带时间戳的访谈引用。
 4. 将分析结果回填至原工作簿 H/K 列，保持其余工作簿结构和样式，并为缺陷单元格添加淡红色高亮。
 
@@ -30,6 +30,8 @@ python -m pip install -r requirements-dev.txt
 ```powershell
 python -m pip install -r requirements-asr.txt
 ```
+
+片段提取与播放需要在运行 FastAPI 的进程 `PATH` 中能找到 `ffmpeg.exe`。刚修改 FFmpeg 环境变量后，请重启 API 服务。
 
 首次使用 GPT 分析前配置 OpenAI API Key。可选地通过 `OPENAI_MODEL` 指定兼容 Structured Outputs 的模型名称（默认为 `gpt-4o`）。
 

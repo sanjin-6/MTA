@@ -2,8 +2,10 @@ import asyncio
 from io import BytesIO
 
 import httpx
+import pytest
 from openpyxl import Workbook
 
+from backend import main
 from backend.main import app
 
 
@@ -60,3 +62,51 @@ def test_rcm_preview_rejects_wrong_file_type() -> None:
     )
 
     assert response.status_code == 400
+
+
+def test_audio_segment_endpoint_returns_wav(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_extract_audio_segment(audio_path: str, start: float, end: float) -> bytes:
+        captured.update(start=start, end=end)
+        return b"RIFF\x00\x00\x00\x00WAVE"
+
+    monkeypatch.setattr(main, "extract_audio_segment", fake_extract_audio_segment)
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/audio/segment",
+            files={"file": ("interview.mp3", b"audio data", "audio/mpeg")},
+            data={"start": "1.25", "end": "3.75"},
+        )
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    assert response.content.startswith(b"RIFF")
+    assert captured == {"start": 1.25, "end": 3.75}
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("4", "4"), ("nan", "5"), ("0", "inf")],
+)
+def test_audio_segment_rejects_invalid_timestamps(
+    monkeypatch: pytest.MonkeyPatch, start: str, end: str
+) -> None:
+    def fail_if_called(*args: object) -> bytes:
+        pytest.fail("Audio extraction must not run for invalid timestamps.")
+
+    monkeypatch.setattr(main, "extract_audio_segment", fail_if_called)
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/audio/segment",
+            files={"file": ("interview.wav", b"audio data", "audio/wav")},
+            data={"start": start, "end": end},
+        )
+    )
+
+    assert response.status_code == 422
