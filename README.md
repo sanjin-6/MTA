@@ -17,7 +17,7 @@ py -3 -m venv .venv
 python -m pip install -r requirements-dev.txt
 ```
 
-语音转写使用可选的 FunASR 依赖。默认从本地 `D:\models` 加载模型，并强制使用 CPU 推理（不使用 AMD GPU）：
+语音转写使用可选的 FunASR、PyTorch 与 torchaudio CPU 依赖。默认从本地 `D:\models` 加载模型，并强制使用 CPU 推理（不使用 AMD GPU）：
 
 | 模型 | 默认目录 |
 | --- | --- |
