@@ -92,6 +92,8 @@ async def transcribe(file: Annotated[UploadFile, File()]) -> TranscriptResponse:
     try:
         segments = await run_in_threadpool(transcribe_audio, audio_path)
         return TranscriptResponse(segments=segments)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.warning("Transcription could not be completed: %s", exc)
         raise HTTPException(status_code=503, detail=str(exc)) from exc

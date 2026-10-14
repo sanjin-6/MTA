@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from backend.audio_utils import convert_audio_to_pcm_wav
 from backend.schemas import TranscriptSegment
 
 
@@ -70,5 +71,9 @@ def _segments_from_result(result: Any) -> list[TranscriptSegment]:
 
 
 def transcribe_audio(audio_path: str | Path) -> list[TranscriptSegment]:
-    result = _load_model().generate(input=str(audio_path), return_spk_res=True)
-    return _segments_from_result(result)
+    preprocessed_path = convert_audio_to_pcm_wav(audio_path)
+    try:
+        result = _load_model().generate(input=str(preprocessed_path), return_spk_res=True)
+        return _segments_from_result(result)
+    finally:
+        preprocessed_path.unlink(missing_ok=True)

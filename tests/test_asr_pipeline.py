@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend import asr_pipeline
 from backend.asr_pipeline import _load_model, _segments_from_result
 from backend.schemas import TranscriptSegment
 
@@ -69,3 +70,30 @@ def test_removes_sensevoice_tags_from_recognized_text() -> None:
 def test_rejects_transcript_segments_with_reversed_timestamps() -> None:
     with pytest.raises(ValueError, match="must not precede"):
         TranscriptSegment(start=5, end=4, speaker_id="Speaker 0", text="发言")
+
+
+def test_transcribes_preprocessed_wav_and_removes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    wav_path = tmp_path / "preprocessed.wav"
+    wav_path.write_bytes(b"wav")
+
+    class FakeModel:
+        def generate(self, *, input: str, return_spk_res: bool) -> list[dict[str, object]]:
+            assert input == str(wav_path)
+            assert return_spk_res is True
+            return [
+                {
+                    "sentence_info": [
+                        {"start": 0, "end": 1000, "spk": 0, "text": "已预处理"}
+                    ]
+                }
+            ]
+
+    monkeypatch.setattr(asr_pipeline, "convert_audio_to_pcm_wav", lambda path: wav_path)
+    monkeypatch.setattr(asr_pipeline, "_load_model", lambda: FakeModel())
+
+    segments = asr_pipeline.transcribe_audio(tmp_path / "interview.mp3")
+
+    assert segments[0].text == "已预处理"
+    assert not wav_path.exists()
