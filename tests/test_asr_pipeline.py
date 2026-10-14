@@ -49,6 +49,23 @@ def test_converts_funasr_timestamps_to_seconds_and_preserves_speaker() -> None:
     assert segments[0].speaker_id == "Speaker 1"
 
 
+def test_removes_sensevoice_tags_from_recognized_text() -> None:
+    segments = _segments_from_result(
+        {
+            "sentence_info": [
+                {
+                    "start": 420,
+                    "end": 5600,
+                    "spk": 0,
+                    "text": "<|zh|><|NEUTRAL|><|Speech|><|woitn|>开饭时间早上九点至下午五点",
+                }
+            ]
+        }
+    )
+
+    assert segments[0].text == "开饭时间早上九点至下午五点"
+
+
 def test_rejects_transcript_segments_with_reversed_timestamps() -> None:
     with pytest.raises(ValueError, match="must not precede"):
         TranscriptSegment(start=5, end=4, speaker_id="Speaker 0", text="发言")

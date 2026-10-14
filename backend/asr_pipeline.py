@@ -1,6 +1,7 @@
 from functools import lru_cache
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from backend.schemas import TranscriptSegment
@@ -29,6 +30,11 @@ def _seconds(value: Any) -> float:
     return float(value) / 1000
 
 
+def _clean_transcript_text(value: Any) -> str:
+    text = re.sub(r"<\|[^|]*\|>", "", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _segments_from_result(result: Any) -> list[TranscriptSegment]:
     entries = result if isinstance(result, list) else [result]
     segments: list[TranscriptSegment] = []
@@ -41,7 +47,7 @@ def _segments_from_result(result: Any) -> list[TranscriptSegment]:
         for sentence in sentence_info:
             if not isinstance(sentence, dict):
                 continue
-            text = str(sentence.get("text") or "").strip()
+            text = _clean_transcript_text(sentence.get("text"))
             start = sentence.get("start")
             end = sentence.get("end")
             speaker = sentence.get("spk", sentence.get("speaker"))
