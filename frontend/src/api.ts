@@ -6,8 +6,19 @@ import type {
   TranscriptResponse,
 } from "./types";
 
+async function fetchResponse(path: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(path, init);
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error("无法连接到 MTA 后端。请确认后端已启动，并检查前端 API 代理端口。");
+    }
+    throw error;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
+  const response = await fetchResponse(path, init);
   if (!response.ok) {
     let message = `请求失败（HTTP ${response.status}）`;
     try {
@@ -115,7 +126,7 @@ export async function exportWorkpaper(
   const body = new FormData();
   body.append("file", file);
   body.append("analysis", JSON.stringify(analysis));
-  const response = await fetch("/export", { method: "POST", body });
+  const response = await fetchResponse("/export", { method: "POST", body });
   if (!response.ok) {
     let message = `底稿导出失败（HTTP ${response.status}）`;
     try {

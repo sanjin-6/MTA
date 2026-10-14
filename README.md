@@ -57,7 +57,7 @@ $env:QWEN_MODEL = "qwen-max"
 窗口一（后端）：
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8001
 ```
 
 窗口二（前端）：
@@ -68,7 +68,7 @@ npm ci
 npm run dev
 ```
 
-打开 Vite 显示的本地地址（默认 `http://127.0.0.1:5173`）。前端开发服务器会将 API 与 SSE 请求代理到 `http://127.0.0.1:8000`。
+打开 Vite 显示的本地地址（默认 `http://127.0.0.1:5173`）。前端开发服务器会将 API 与 SSE 请求代理到 `http://127.0.0.1:8001`。使用 8001 是为了避免与机器上可能已运行的旧版 MTA API（通常占用 8000）冲突；前端需连接包含 `/jobs/transcription` 路由的当前 FastAPI 服务。
 
 ## 构建与单服务运行
 
@@ -79,10 +79,10 @@ Set-Location .\frontend
 npm ci
 npm run build
 Set-Location ..
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
 ```
 
-打开 `http://127.0.0.1:8000`。未生成 `frontend/dist` 时，API `/` 会明确提示先构建前端。
+打开 `http://127.0.0.1:8001`。未生成 `frontend/dist` 时，API `/` 会明确提示先构建前端。
 
 ## API 与工作簿说明
 
