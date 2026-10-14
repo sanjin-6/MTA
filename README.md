@@ -4,7 +4,7 @@
 
 1. 上传 MP3/WAV/M4A 录音与 `.xlsx` RCM 工作簿。
 2. FFmpeg 先将上传录音统一转换为 16 kHz、单声道、16-bit PCM WAV，再由本地 FunASR 识别和分离说话人；支持全局重命名、逐字稿校对及提取播放选中的访谈音频片段。
-3. 通过 GPT-4o 对照控制目标生成走访记录、控制频率、控制差距、缺陷及带时间戳的访谈引用。
+3. 通过 OpenAI GPT-4o 或阿里云百炼通义千问 Max 对照控制目标生成走访记录、控制频率、控制差距、缺陷及带时间戳的访谈引用。
 4. 将分析结果回填至原工作簿 H/K 列，保持其余工作簿结构和样式，并为缺陷单元格添加淡红色高亮。
 
 修改访谈逐字稿或更换 RCM/录音后，先前的分析结果和导出文件会失效，需重新分析后再导出。导出工作簿由用户在“导出底稿”页显式触发，避免页面刷新时重复生成。
@@ -35,13 +35,15 @@ python -m pip install -r requirements-asr.txt
 
 ASR 前预处理和片段提取都需要在运行 FastAPI 的进程 `PATH` 中能找到 `ffmpeg.exe`。刚修改 FFmpeg 环境变量后，请重启 API 服务。
 
-首次使用 GPT 分析前配置 OpenAI API Key。可选地通过 `OPENAI_MODEL` 指定兼容 Structured Outputs 的模型名称（默认为 `gpt-4o`）。
+默认使用 OpenAI GPT-4o。配置百炼通义千问 Max 时，将以下变量设置在启动 FastAPI 的 PowerShell 窗口中：
 
 ```powershell
-$env:OPENAI_API_KEY = "your-api-key"
+$env:AUDIT_LLM_PROVIDER = "qwen"
+$env:DASHSCOPE_API_KEY = "your-dashscope-api-key"
+$env:QWEN_MODEL = "qwen-max"
 ```
 
-API Key 只从环境变量读取，不应写入仓库文件。
+百炼兼容 API 地址默认使用中国内地 `https://dashscope.aliyuncs.com/compatible-mode/v1`。如使用其他地域或业务空间专属地址，可设置 `DASHSCOPE_BASE_URL`；API Key 必须与所选地域匹配。可切回 OpenAI：设置 `AUDIT_LLM_PROVIDER` 为 `openai`，配置 `OPENAI_API_KEY`；可选用 `OPENAI_MODEL` 和 `OPENAI_BASE_URL` 指定模型和兼容 API 地址。API Key 只从环境变量读取，不应写入仓库文件。修改模型配置后重启 FastAPI。
 
 ## 启动
 

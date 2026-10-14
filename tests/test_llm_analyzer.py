@@ -1,6 +1,15 @@
+from types import SimpleNamespace
+
 import pytest
 
-from backend.llm_analyzer import LLMAnalysisError, _validate_analysis
+from backend import llm_analyzer
+from backend.llm_analyzer import (
+    LLMAnalysisError,
+    LLMConfigurationError,
+    _client_settings,
+    _validate_analysis,
+    analyze_rcm,
+)
 from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
 
 
@@ -61,3 +70,155 @@ def test_rejects_duplicate_objective_results() -> None:
 
     with pytest.raises(LLMAnalysisError, match="duplicate identifiers: 1"):
         _validate_analysis(RCMRootAnalysis(results=[_result("1"), _result("1")]), objectives)
+
+
+def test_qwen_settings_use_dashscope_key_and_openai_compatible_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.delenv("DASHSCOPE_BASE_URL", raising=False)
+    monkeypatch.delenv("QWEN_MODEL", raising=False)
+
+    assert _client_settings() == (
+        "qwen",
+        "test-key",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "qwen-max",
+    )
+
+
+def test_qwen_analysis_uses_json_object_and_validates_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setenv("DASHSCOPE_BASE_URL", "https://example.test/v1")
+    monkeypatch.setenv("QWEN_MODEL", "qwen-max")
+    captured: dict[str, object] = {}
+    response_body = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+
+    def create_completion(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=response_body))]
+        )
+
+    def fake_openai(**kwargs: str) -> object:
+        captured["client"] = kwargs
+        return SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        )
+
+    monkeypatch.setattr(llm_analyzer, "OpenAI", fake_openai)
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+
+    analysis = analyze_rcm(objectives, "访谈逐字稿")
+
+    assert analysis.results[0].objective_no == "1"
+    assert captured["client"] == {
+        "api_key": "test-key",
+        "base_url": "https://example.test/v1",
+    }
+    assert captured["model"] == "qwen-max"
+    assert captured["response_format"] == {"type": "json_object"}
+    assert "JSON" in captured["messages"][1]["content"]
+
+
+def test_openai_analysis_keeps_structured_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-test")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    captured: dict[str, object] = {}
+    expected = RCMRootAnalysis(results=[_result("1")])
+
+    def parse_completion(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(parsed=expected))]
+        )
+
+    def fake_openai(**kwargs: str) -> object:
+        captured["client"] = kwargs
+        return SimpleNamespace(
+            beta=SimpleNamespace(
+                chat=SimpleNamespace(
+                    completions=SimpleNamespace(parse=parse_completion)
+                )
+            )
+        )
+
+    monkeypatch.setattr(llm_analyzer, "OpenAI", fake_openai)
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+
+    analysis = analyze_rcm(objectives, "访谈逐字稿")
+
+    assert analysis == expected
+    assert captured["client"] == {"api_key": "test-openai-key"}
+    assert captured["model"] == "gpt-4o-test"
+    assert captured["response_format"] is RCMRootAnalysis
+
+
+def test_qwen_requires_dashscope_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+
+    with pytest.raises(LLMConfigurationError, match="DASHSCOPE_API_KEY is not set"):
+        analyze_rcm([], "访谈逐字稿")
+
+
+def test_qwen_rejects_invalid_json_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **kwargs: SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content='{"bad":true}'))]
+                    )
+                )
+            )
+        ),
+    )
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+
+    with pytest.raises(LLMAnalysisError, match="does not match the required analysis schema"):
+        analyze_rcm(objectives, "访谈逐字稿")
+
+
+def test_rejects_unknown_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "unknown")
+
+    with pytest.raises(LLMConfigurationError, match="AUDIT_LLM_PROVIDER"):
+        _client_settings()
