@@ -1,0 +1,55 @@
+# 内控审计访谈智能化工具（MVP）
+
+基于 Streamlit、FastAPI、FunASR、OpenAI Structured Outputs 与 openpyxl 的内控审计访谈工作流：
+
+1. 上传 MP3/WAV/M4A 录音与 `.xlsx` RCM 工作簿。
+2. 本地 FunASR 进行语音识别和说话人分离，支持全局重命名及逐字稿校对。
+3. 通过 GPT-4o 对照控制目标生成走访记录、控制频率、控制差距、缺陷及带时间戳的访谈引用。
+4. 将分析结果回填至原工作簿 H/K 列，保持其余工作簿结构和样式，并为缺陷单元格添加淡红色高亮。
+
+## 环境准备
+
+需要 Python 3.10 或更新版本。
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+```
+
+语音转写使用可选的 FunASR 依赖及其模型，首次转写时会下载模型文件：
+
+```powershell
+python -m pip install -r requirements-asr.txt
+```
+
+首次使用 GPT 分析前配置 OpenAI API Key。可选地通过 `OPENAI_MODEL` 指定兼容 Structured Outputs 的模型名称（默认为 `gpt-4o`）。
+ASR、VAD 和说话人模型可分别通过 `AUDIT_ASR_MODEL`、`AUDIT_VAD_MODEL`、`AUDIT_SPEAKER_MODEL` 覆盖。
+
+```powershell
+$env:OPENAI_API_KEY = "your-api-key"
+```
+
+API Key 只从环境变量读取，不应写入仓库文件。
+
+## 启动
+
+在两个 PowerShell 窗口中从项目根目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+Streamlit 默认连接 `http://127.0.0.1:8000`。如 API 部署在其他地址，可在启动 Streamlit 前设置 `AUDIT_API_URL`。
+
+RCM 解析会在工作簿中查找 `Control objective` 表头，并读取可选的 `Key Procedure` 列。导出按技术方案要求写入 H（走访记录）、I（控制差距）、J（缺陷）及 K（引用）；目标编号从其列值的开头提取。缺少目标编号、目标重复或模型返回目标不完整时会显示错误，不会导出部分分析结果。
+
+## 测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```

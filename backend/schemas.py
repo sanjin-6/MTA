@@ -1,0 +1,44 @@
+from pydantic import BaseModel, Field, model_validator
+
+
+class TranscriptSegment(BaseModel):
+    start: float = Field(ge=0)
+    end: float = Field(ge=0)
+    speaker_id: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def end_follows_start(self) -> "TranscriptSegment":
+        if self.end < self.start:
+            raise ValueError("Transcript segment end must not precede its start.")
+        return self
+
+
+class RCMObjective(BaseModel):
+    objective_no: str
+    control_objective: str
+    key_procedure: str = ""
+    worksheet_row: int = Field(ge=1)
+
+
+class RCMRowAnalysis(BaseModel):
+    objective_no: str = Field(description="Exact objective identifier from the RCM")
+    current_control_activities: str = Field(description="Control activities actually described in the interview")
+    control_frequency: str = Field(description="Frequency of the control activities, or '未提及'")
+    walkthrough_document: str = Field(description="Walkthrough summary grounded in interview evidence")
+    control_gap: str = Field(description="Difference between the control objective and described practice")
+    deficiency: str = Field(description="Deficiency description, or '无' if none is evidenced")
+    is_deficiency: bool
+    reference: str = Field(description="Transcript timestamps supporting the conclusion, or '无'")
+
+
+class RCMRootAnalysis(BaseModel):
+    results: list[RCMRowAnalysis]
+
+
+class RCMPreview(BaseModel):
+    objectives: list[RCMObjective]
+
+
+class TranscriptResponse(BaseModel):
+    segments: list[TranscriptSegment]

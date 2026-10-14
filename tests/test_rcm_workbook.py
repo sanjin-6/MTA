@@ -1,0 +1,117 @@
+from copy import copy
+from io import BytesIO
+
+import pytest
+from openpyxl import Workbook, load_workbook
+
+from backend.rcm_workbook import export_workpaper, read_rcm_objectives
+from backend.schemas import RCMRootAnalysis, RCMRowAnalysis
+
+
+def _workbook_bytes() -> bytes:
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "RCM"
+    worksheet.append(["Entity", "Risk", "Key Procedure", "Control objective", "", "", "", "Walkthrough"])
+    worksheet.append(["Treasury", "Cash", "Monthly reconciliation", "1.1 Ensure cash is reconciled"])
+    worksheet.append(["Treasury", "Access", "Manager approval", "2. Approvals are authorized"])
+    worksheet["J2"] = "Existing template value"
+    font = copy(worksheet["J2"].font)
+    font.italic = True
+    worksheet["J2"].font = font
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def _analysis() -> RCMRootAnalysis:
+    return RCMRootAnalysis(
+        results=[
+            RCMRowAnalysis(
+                objective_no="1.1",
+                current_control_activities="每月编制银行对账。",
+                control_frequency="每月",
+                walkthrough_document="财务人员每月编制银行对账。",
+                control_gap="未提及复核证据。",
+                deficiency="复核控制未获访谈证据支持。",
+                is_deficiency=True,
+                reference="00:01:10-00:01:25",
+            ),
+            RCMRowAnalysis(
+                objective_no="2",
+                current_control_activities="经理审批付款。",
+                control_frequency="每笔付款",
+                walkthrough_document="经理对付款进行审批。",
+                control_gap="无",
+                deficiency="无",
+                is_deficiency=False,
+                reference="00:02:00-00:02:18",
+            ),
+        ]
+    )
+
+
+def test_reads_objectives_from_detected_headers() -> None:
+    objectives = read_rcm_objectives(_workbook_bytes())
+
+    assert [(item.objective_no, item.worksheet_row) for item in objectives] == [
+        ("1.1", 2),
+        ("2", 3),
+    ]
+    assert objectives[0].key_procedure == "Monthly reconciliation"
+
+
+def test_export_preserves_template_and_highlights_deficiency() -> None:
+    source = _workbook_bytes()
+    exported = export_workpaper(source, _analysis())
+    workbook = load_workbook(BytesIO(exported))
+    worksheet = workbook["RCM"]
+
+    assert worksheet["H2"].value == (
+        "当前控制活动：每月编制银行对账。\n"
+        "控制频率：每月\n"
+        "走访记录：财务人员每月编制银行对账。"
+    )
+    assert worksheet["I2"].value == "未提及复核证据。"
+    assert worksheet["J2"].value == "复核控制未获访谈证据支持。"
+    assert worksheet["K2"].value == "00:01:10-00:01:25"
+    assert worksheet["J2"].fill.fgColor.rgb == "00FADBD8"
+    assert worksheet["J2"].font.bold is True
+    assert worksheet["J2"].font.italic is True
+    assert worksheet["J3"].value == "无"
+    assert worksheet["J3"].fill.fill_type is None
+
+
+def test_rejects_workbook_without_control_objective_header() -> None:
+    workbook = Workbook()
+    workbook.active.append(["Name", "Procedure"])
+    output = BytesIO()
+    workbook.save(output)
+
+    with pytest.raises(ValueError, match="Could not find"):
+        read_rcm_objectives(output.getvalue())
+
+
+def test_rejects_workbook_without_key_procedure_header() -> None:
+    workbook = Workbook()
+    workbook.active.append(["Control objective"])
+    workbook.active.append(["1. Authorization"])
+    output = BytesIO()
+    workbook.save(output)
+
+    with pytest.raises(ValueError, match="Could not find a 'Key Procedure'"):
+        read_rcm_objectives(output.getvalue())
+
+
+def test_export_rejects_partial_analysis() -> None:
+    incomplete = RCMRootAnalysis(results=[_analysis().results[0]])
+
+    with pytest.raises(ValueError, match="missing control objective identifiers: 2"):
+        export_workpaper(_workbook_bytes(), incomplete)
+
+
+def test_export_rejects_duplicate_analysis_identifiers() -> None:
+    duplicate = RCMRootAnalysis(results=[_analysis().results[0], _analysis().results[0]])
+
+    with pytest.raises(ValueError, match="duplicate control objective identifiers"):
+        export_workpaper(_workbook_bytes(), duplicate)

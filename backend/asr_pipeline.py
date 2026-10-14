@@ -1,0 +1,67 @@
+from functools import lru_cache
+import os
+from pathlib import Path
+from typing import Any
+
+from backend.schemas import TranscriptSegment
+
+
+@lru_cache(maxsize=1)
+def _load_model() -> Any:
+    try:
+        from funasr import AutoModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "FunASR is not installed. Install the optional dependencies with "
+            "'pip install -r requirements-asr.txt' to enable audio transcription."
+        ) from exc
+
+    return AutoModel(
+        model=os.getenv("AUDIT_ASR_MODEL", "iic/SenseVoiceSmall"),
+        vad_model=os.getenv("AUDIT_VAD_MODEL", "fsmn-vad"),
+        spk_model=os.getenv("AUDIT_SPEAKER_MODEL", "cam++"),
+        disable_update=True,
+    )
+
+
+def _seconds(value: Any) -> float:
+    return float(value) / 1000
+
+
+def _segments_from_result(result: Any) -> list[TranscriptSegment]:
+    entries = result if isinstance(result, list) else [result]
+    segments: list[TranscriptSegment] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sentence_info = entry.get("sentence_info")
+        if not isinstance(sentence_info, list):
+            continue
+        for sentence in sentence_info:
+            if not isinstance(sentence, dict):
+                continue
+            text = str(sentence.get("text") or "").strip()
+            start = sentence.get("start")
+            end = sentence.get("end")
+            speaker = sentence.get("spk", sentence.get("speaker"))
+            if not text or start is None or end is None or speaker is None:
+                continue
+            segments.append(
+                TranscriptSegment(
+                    start=_seconds(start),
+                    end=_seconds(end),
+                    speaker_id=f"Speaker {speaker}",
+                    text=text,
+                )
+            )
+    if not segments:
+        raise RuntimeError(
+            "The ASR model returned no timestamped speaker segments. "
+            "Check the audio and the installed FunASR model versions."
+        )
+    return segments
+
+
+def transcribe_audio(audio_path: str | Path) -> list[TranscriptSegment]:
+    result = _load_model().generate(input=str(audio_path), return_spk_res=True)
+    return _segments_from_result(result)
