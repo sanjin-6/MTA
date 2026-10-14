@@ -132,6 +132,9 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert captured["model"] == "qwen-max"
     assert captured["response_format"] == {"type": "json_object"}
     assert "JSON" in captured["messages"][1]["content"]
+    assert '"results"' in captured["messages"][1]["content"]
+    assert '"current_control_activities"' in captured["messages"][1]["content"]
+    assert '"is_deficiency":false' in captured["messages"][1]["content"]
 
 
 def test_openai_analysis_keeps_structured_outputs(

@@ -89,7 +89,13 @@ def analyze_rcm(
         "the transcript does not mention it; state that evidence was not provided in the gap "
         "when appropriate. Set deficiency to '无' and is_deficiency to false unless the evidence "
         "supports an actual control deficiency. Include relevant timestamps in reference. "
-        "Return the result as JSON matching the required schema.\n\n"
+        "Return only valid JSON, without Markdown or commentary, using exactly this structure: "
+        '{"results":[{"objective_no":"exact RCM identifier",'
+        '"current_control_activities":"string","control_frequency":"string",'
+        '"walkthrough_document":"string","control_gap":"string","deficiency":"string",'
+        '"is_deficiency":false,"reference":"string"}]}. '
+        "Include every listed field for every objective. Use strings for all fields except "
+        "is_deficiency, which must be a JSON boolean.\n\n"
         f"<rcm_objectives>\n{json.dumps(objective_context, ensure_ascii=False)}\n"
         f"</rcm_objectives>\n\n<interview_transcript>\n{transcript}\n"
         "</interview_transcript>"
