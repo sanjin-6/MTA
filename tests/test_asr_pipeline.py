@@ -1,7 +1,36 @@
+import sys
+from types import SimpleNamespace
+
 import pytest
 
-from backend.asr_pipeline import _segments_from_result
+from backend.asr_pipeline import _load_model, _segments_from_result
 from backend.schemas import TranscriptSegment
+
+
+def test_loads_local_models_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_auto_model(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setitem(sys.modules, "funasr", SimpleNamespace(AutoModel=fake_auto_model))
+    monkeypatch.delenv("AUDIT_ASR_MODEL", raising=False)
+    monkeypatch.delenv("AUDIT_VAD_MODEL", raising=False)
+    monkeypatch.delenv("AUDIT_SPEAKER_MODEL", raising=False)
+    _load_model.cache_clear()
+    try:
+        _load_model()
+    finally:
+        _load_model.cache_clear()
+
+    assert captured == {
+        "model": r"D:\models\SenseVoice",
+        "vad_model": r"D:\models\fsmn-vad",
+        "spk_model": r"D:\models\campplus",
+        "device": "cpu",
+        "disable_update": True,
+    }
 
 
 def test_converts_funasr_timestamps_to_seconds_and_preserves_speaker() -> None:

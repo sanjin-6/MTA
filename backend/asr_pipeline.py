@@ -17,9 +17,10 @@ def _load_model() -> Any:
         ) from exc
 
     return AutoModel(
-        model=os.getenv("AUDIT_ASR_MODEL", "iic/SenseVoiceSmall"),
-        vad_model=os.getenv("AUDIT_VAD_MODEL", "fsmn-vad"),
-        spk_model=os.getenv("AUDIT_SPEAKER_MODEL", "cam++"),
+        model=os.getenv("AUDIT_ASR_MODEL", r"D:\models\SenseVoice"),
+        vad_model=os.getenv("AUDIT_VAD_MODEL", r"D:\models\fsmn-vad"),
+        spk_model=os.getenv("AUDIT_SPEAKER_MODEL", r"D:\models\campplus"),
+        device="cpu",
         disable_update=True,
     )
 

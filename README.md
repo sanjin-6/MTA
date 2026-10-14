@@ -17,14 +17,21 @@ py -3 -m venv .venv
 python -m pip install -r requirements-dev.txt
 ```
 
-语音转写使用可选的 FunASR 依赖及其模型，首次转写时会下载模型文件：
+语音转写使用可选的 FunASR 依赖。默认从本地 `D:\models` 加载模型，并强制使用 CPU 推理（不使用 AMD GPU）：
+
+| 模型 | 默认目录 |
+| --- | --- |
+| SenseVoice | `D:\models\SenseVoice` |
+| FSMN-VAD | `D:\models\fsmn-vad` |
+| CAM++（说话人） | `D:\models\campplus` |
+
+如模型目录不同，可在启动 API 前覆盖 `AUDIT_ASR_MODEL`、`AUDIT_VAD_MODEL`、`AUDIT_SPEAKER_MODEL` 环境变量。安装 FunASR 依赖：
 
 ```powershell
 python -m pip install -r requirements-asr.txt
 ```
 
 首次使用 GPT 分析前配置 OpenAI API Key。可选地通过 `OPENAI_MODEL` 指定兼容 Structured Outputs 的模型名称（默认为 `gpt-4o`）。
-ASR、VAD 和说话人模型可分别通过 `AUDIT_ASR_MODEL`、`AUDIT_VAD_MODEL`、`AUDIT_SPEAKER_MODEL` 覆盖。
 
 ```powershell
 $env:OPENAI_API_KEY = "your-api-key"
