@@ -8,6 +8,8 @@ import type {
 } from "./types";
 
 interface AuditState {
+  currentStep: number;
+  demoMode: boolean;
   audioFile: File | null;
   rcmFile: File | null;
   objectives: RCMObjective[];
@@ -17,6 +19,8 @@ interface AuditState {
   confirmedObjectiveNos: string[];
   job: TranscriptionJob | null;
   error: string | null;
+  setCurrentStep: (step: number) => void;
+  setDemoMode: (enabled: boolean) => void;
   setAudioFile: (file: File | null) => void;
   setRCMFile: (file: File | null) => void;
   setObjectives: (objectives: RCMObjective[]) => void;
@@ -36,6 +40,8 @@ const invalidatedAnalysis = {
 };
 
 export const useAuditStore = create<AuditState>()((set) => ({
+  currentStep: 1,
+  demoMode: false,
   audioFile: null,
   rcmFile: null,
   objectives: [],
@@ -45,8 +51,11 @@ export const useAuditStore = create<AuditState>()((set) => ({
   confirmedObjectiveNos: [],
   job: null,
   error: null,
+  setCurrentStep: (currentStep) => set({ currentStep }),
+  setDemoMode: (demoMode) => set({ demoMode }),
   setAudioFile: (audioFile) =>
     set({
+      demoMode: false,
       audioFile,
       segments: [],
       speakerNames: {},
@@ -56,6 +65,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
     }),
   setRCMFile: (rcmFile) =>
     set({
+      demoMode: false,
       rcmFile,
       objectives: [],
       error: null,
@@ -71,19 +81,19 @@ export const useAuditStore = create<AuditState>()((set) => ({
           state.speakerNames[speakerId] ?? speakerId,
         ]),
       ),
-      ...invalidatedAnalysis,
+      ...(state.demoMode ? {} : invalidatedAnalysis),
     })),
   setSpeakerName: (speakerId, name) =>
     set((state) => ({
       speakerNames: { ...state.speakerNames, [speakerId]: name },
-      ...invalidatedAnalysis,
+      ...(state.demoMode ? {} : invalidatedAnalysis),
     })),
   editSegment: (index, text) =>
     set((state) => ({
       segments: state.segments.map((segment, currentIndex) =>
         currentIndex === index ? { ...segment, text } : segment,
       ),
-      ...invalidatedAnalysis,
+      ...(state.demoMode ? {} : invalidatedAnalysis),
     })),
   setJob: (job) => set({ job }),
   setAnalysis: (analysis) =>

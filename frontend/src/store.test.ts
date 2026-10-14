@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { demoAnalysis, demoSegments } from "./demoData";
 import { useAuditStore } from "./store";
 import type { RCMRootAnalysis, TranscriptSegment } from "./types";
+import { buildTranscript } from "./workflow";
 
 const segments: TranscriptSegment[] = [
   { start: 1, end: 2, speaker_id: "Speaker 0", text: "原始访谈内容" },
@@ -24,6 +26,8 @@ const analysis: RCMRootAnalysis = {
 
 function resetStore() {
   const state = useAuditStore.getState();
+  state.setDemoMode(false);
+  state.setCurrentStep(1);
   state.setAudioFile(null);
   state.setRCMFile(null);
   state.setObjectives([]);
@@ -70,5 +74,25 @@ describe("audit workbench state", () => {
 
     expect(useAuditStore.getState().analysis?.results[0].control_gap).toBe("发现新的差距");
     expect(useAuditStore.getState().confirmedObjectiveNos).toEqual([]);
+  });
+
+  it("tracks all four selectable wizard steps", () => {
+    useAuditStore.getState().setCurrentStep(4);
+
+    expect(useAuditStore.getState().currentStep).toBe(4);
+  });
+
+  it("keeps clearly labeled demo findings available while speaker names update transcript output", () => {
+    const store = useAuditStore.getState();
+    store.setDemoMode(true);
+    store.setSegments(demoSegments);
+    store.setAnalysis(demoAnalysis);
+
+    useAuditStore.getState().setSpeakerName("Speaker 1", "资金主管-王明");
+
+    const state = useAuditStore.getState();
+    expect(state.speakerNames["Speaker 1"]).toBe("资金主管-王明");
+    expect(buildTranscript(state.segments, state.speakerNames)).toContain("资金主管-王明:");
+    expect(state.analysis?.results.filter((result) => result.is_deficiency).map((result) => result.objective_no)).toEqual(["B2", "B3"]);
   });
 });
