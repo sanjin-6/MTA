@@ -1,12 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { previewRCM } from "./api";
+import { apiRoutes } from "./apiRoutes";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("API connection errors", () => {
+  it("proxies voiceprint API requests to the backend", () => {
+    expect(apiRoutes).toContain("/voiceprints");
+  });
+
   it("explains when the backend cannot be reached during an upload request", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
     const file = new File(["workbook"], "controls.xlsx");
