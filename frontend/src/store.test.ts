@@ -65,6 +65,21 @@ describe("audit workbench state", () => {
     expect(useAuditStore.getState().speakerNames["Speaker 0"]).toBe("审计师");
   });
 
+  it("clears speaker identity candidates when replacing or loading audio", () => {
+    const store = useAuditStore.getState();
+    store.setSpeakerMatches([
+      {
+        speaker_id: "Speaker 0",
+        candidate_name: "王经理",
+        score: 0.9,
+      },
+    ]);
+
+    useAuditStore.getState().setAudioFile(null);
+
+    expect(useAuditStore.getState().speakerMatches).toEqual([]);
+  });
+
   it("requires the edited finding to be confirmed again", () => {
     const store = useAuditStore.getState();
     store.setAnalysis(analysis);

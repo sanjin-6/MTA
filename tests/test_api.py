@@ -34,6 +34,51 @@ def test_health_endpoint() -> None:
     assert response.json() == {"status": "ok"}
 
 
+def test_voiceprint_registration_listing_and_deletion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("XFYUN_VOICEPRINT_DB_PATH", str(tmp_path / "voiceprints.sqlite3"))
+    calls: list[tuple[object, ...]] = []
+
+    class FakeVoiceprintClient:
+        def register(self, group, feature_id, name, audio_path) -> None:
+            assert audio_path.is_file()
+            calls.append(("register", group, feature_id, name))
+
+        def delete(self, group, feature_id) -> None:
+            calls.append(("delete", group, feature_id))
+
+    monkeypatch.setattr(main, "XfyunVoiceprintClient", FakeVoiceprintClient)
+    monkeypatch.setattr(main, "_ensure_voiceprint_group", lambda client: "test-group")
+
+    async def run_voiceprint_flow() -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+        registered = await _request(
+            "POST",
+            "/voiceprints",
+            files={"file": ("sample.wav", b"audio sample", "audio/wav")},
+            data={"display_name": "王经理"},
+        )
+        feature_id = registered.json()["feature_id"]
+        listed = await _request("GET", "/voiceprints")
+        deleted = await _request("DELETE", f"/voiceprints/{feature_id}")
+        return registered, listed, deleted
+
+    registered, listed, deleted = asyncio.run(run_voiceprint_flow())
+
+    assert registered.status_code == 201
+    assert registered.json()["display_name"] == "王经理"
+    assert listed.json() == [
+        {
+            "feature_id": registered.json()["feature_id"],
+            "display_name": "王经理",
+        }
+    ]
+    assert deleted.status_code == 204
+    assert calls[0][0:1] == ("register",)
+    assert calls[1][0:1] == ("delete",)
+    assert asyncio.run(_request("GET", "/voiceprints")).json() == []
+
+
 def test_transcription_job_publishes_sse_progress_and_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

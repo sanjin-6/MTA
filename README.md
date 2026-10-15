@@ -9,6 +9,7 @@ MTA 使用 **React 19 + TypeScript + Tailwind CSS** 单页工作台和 **FastAPI
 5. 按 RCM 控制目标生成走访记录和缺陷分析，允许审计人员编辑并逐项确认后，回填导出原始 Excel 工作簿。
 
 FFmpeg 在本机将音频标准化为 16 kHz 单声道 WAV；标准化后的完整音频随后上传至讯飞 LFASR 公有云进行异步转写和说话人角色分离。LFASR 返回的文本、说话人和毫秒时间戳会作为同一片段映射至逐字稿。使用 AI 术语校对或 RCM 分析时，逐字稿文本会发送至所配置的 Qwen 或 OpenAI 兼容服务；默认 Qwen 文本模型为 Qwen3.5-Plus。RCM 工作簿不会发送给 LLM 服务。上传前请确认已获准将录音与逐字稿发送到所配置的云服务，并核实服务地域、隐私和数据保留要求。讯飞文档注明角色分离功能仍属测试效果，所有 AI 结果及说话人编号都需要审计人员核验。
+若已登记声纹，MTA 会从每位 LFASR 说话人的最长片段中截取最多 12 秒，发送至讯飞声纹 1:N 接口查询一个候选身份。候选姓名和相似度不会自动覆盖逐字稿中的匿名说话人编号，必须由审计人员确认。录音与声纹样本属于敏感生物识别信息；仅登记取得本人授权的样本，并在使用前确认组织政策、适用法律和讯飞服务条款允许该用途。讯飞 LFASR 与声纹服务分别处理数据；删除 MTA 档案会同步请求删除讯飞侧对应特征。
 
 修改录音、RCM 工作簿、逐字稿或说话人映射后，旧的 RCM 分析会失效。Excel 导出只有在每个控制目标都由审计人员确认后才可执行。
 
@@ -27,9 +28,13 @@ python -m pip install -r requirements-dev.txt
 ```powershell
 $env:XFYUN_APP_ID = "your-iflytek-app-id"
 $env:XFYUN_API_SECRET = "your-iflytek-lfasr-secret"
+$env:XFYUN_VOICEPRINT_API_KEY = "your-iflytek-voiceprint-api-key"
+$env:XFYUN_VOICEPRINT_API_SECRET = "your-iflytek-voiceprint-api-secret"
 ```
 
 LFASR 角色分离通过 `has_seperate=true` 和 `role_type=1` 开启。`XFYUN_SPEAKER_NUMBER` 可设置说话人数（`0` 表示盲分，允许范围 `0-10`，默认 `2`；已知人数时建议按访谈情况配置）。讯飞建议每片 10 MB 上传，并将任务进度轮询间隔设为 20 秒；应用按此执行。服务支持最长 5 小时、500 MB 的音频。`XFYUN_LFASR_BASE_URL` 可覆盖接口地址，但必须使用 HTTPS。角色分离准确度依赖录音质量，讯飞文档注明该功能仍属测试效果，不应视为真实身份验证。FFmpeg 还用于网页中的音频片段播放。安装或修改 FFmpeg 环境变量后，请重启 FastAPI。
+
+MTA 的“登记声纹身份”可为每个人上传经授权的样本；样本会转换为 16 kHz 单声道 MP3 后发送到讯飞声纹服务（音频 Base64 最大 4 MB）。LFASR 使用 `XFYUN_APP_ID` / `XFYUN_API_SECRET`；声纹能力的 API Key 和 API Secret 单独使用 `XFYUN_VOICEPRINT_API_KEY` / `XFYUN_VOICEPRINT_API_SECRET`。声纹 App ID 默认沿用 `XFYUN_APP_ID`，也可通过 `XFYUN_VOICEPRINT_APP_ID` 单独设置。声纹资料姓名和讯飞 feature ID 保存在本机 SQLite：Windows 默认 `%LOCALAPPDATA%\MTA\voiceprints.sqlite3`；可用 `XFYUN_VOICEPRINT_DB_PATH` 指定位置。音频声纹特征保存在讯飞服务端，删除档案时 MTA 会先请求删除云端特征。
 
 ## 配置 LLM
 
@@ -81,6 +86,7 @@ Set-Location ..
 
 - `POST /jobs/transcription` 创建异步语音转录任务；通过 `GET /jobs/{job_id}/events` 接收 SSE 进度，通过 `GET /jobs/{job_id}` 查询当前状态。
 - 转录任务先使用 FFmpeg 标准化音频，然后调用讯飞 LFASR 异步接口；讯飞任务可能需要较长时间，后端按 20 秒间隔轮询，最长等待 5 小时。
+- 可在第一步登记/删除声纹档案；启用档案后，对每位说话人最长的一个片段（最多 12 秒）调用讯飞 `searchFea` 1:N 查询。候选仅作辅助，需人工确认后才映射姓名。
 - `POST /transcript/correct` 可选地校对逐字稿文本。接口拒绝模型更改片段数量、说话人或时间戳。
 - RCM 解析查找工作簿中的 `Control objective` 和 `Key Procedure` 表头。
 - 导出按工作簿布局回填 H（走访记录）、I（控制差距）、J（缺陷）和 K（引用），保留其余原始工作簿结构；缺陷单元格会添加淡红色标记。

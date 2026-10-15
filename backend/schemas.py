@@ -16,6 +16,12 @@ class TranscriptSegment(BaseModel):
         return self
 
 
+class SpeakerMatch(BaseModel):
+    speaker_id: str = Field(min_length=1)
+    candidate_name: str = Field(min_length=1)
+    score: float = Field(ge=0, le=1)
+
+
 class RCMObjective(BaseModel):
     objective_no: str
     control_objective: str
@@ -44,6 +50,7 @@ class RCMPreview(BaseModel):
 
 class TranscriptResponse(BaseModel):
     segments: list[TranscriptSegment]
+    speaker_matches: list[SpeakerMatch] = Field(default_factory=list)
 
 
 class TranscriptCorrectionRequest(BaseModel):
@@ -60,4 +67,10 @@ class TranscriptionJobResponse(BaseModel):
     progress: int = Field(ge=0, le=100)
     message: str
     segments: list[TranscriptSegment] | None = None
+    speaker_matches: list[SpeakerMatch] = Field(default_factory=list)
     error: str | None = None
+
+
+class VoiceprintProfile(BaseModel):
+    feature_id: str = Field(min_length=1)
+    display_name: str = Field(min_length=1)

@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type {
   RCMObjective,
   RCMRootAnalysis,
+  SpeakerMatch,
   TranscriptionJob,
   TranscriptSegment,
 } from "./types";
@@ -15,6 +16,7 @@ interface AuditState {
   objectives: RCMObjective[];
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
+  speakerMatches: SpeakerMatch[];
   analysis: RCMRootAnalysis | null;
   confirmedObjectiveNos: string[];
   job: TranscriptionJob | null;
@@ -26,6 +28,7 @@ interface AuditState {
   setObjectives: (objectives: RCMObjective[]) => void;
   setSegments: (segments: TranscriptSegment[]) => void;
   setSpeakerName: (speakerId: string, name: string) => void;
+  setSpeakerMatches: (matches: SpeakerMatch[]) => void;
   editSegment: (index: number, text: string) => void;
   setJob: (job: TranscriptionJob | null) => void;
   setAnalysis: (analysis: RCMRootAnalysis | null) => void;
@@ -47,6 +50,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
   objectives: [],
   segments: [],
   speakerNames: {},
+  speakerMatches: [],
   analysis: null,
   confirmedObjectiveNos: [],
   job: null,
@@ -59,6 +63,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
       audioFile,
       segments: [],
       speakerNames: {},
+      speakerMatches: [],
       job: null,
       error: null,
       ...invalidatedAnalysis,
@@ -88,6 +93,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
       speakerNames: { ...state.speakerNames, [speakerId]: name },
       ...(state.demoMode ? {} : invalidatedAnalysis),
     })),
+  setSpeakerMatches: (speakerMatches) => set({ speakerMatches }),
   editSegment: (index, text) =>
     set((state) => ({
       segments: state.segments.map((segment, currentIndex) =>

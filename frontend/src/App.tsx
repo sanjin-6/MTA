@@ -38,6 +38,7 @@ export default function App() {
     objectives,
     segments,
     speakerNames,
+    speakerMatches,
     analysis,
     confirmedObjectiveNos,
     job,
@@ -49,6 +50,7 @@ export default function App() {
     setObjectives,
     setSegments,
     setSpeakerName,
+    setSpeakerMatches,
     editSegment,
     setJob,
     setAnalysis,
@@ -98,6 +100,7 @@ export default function App() {
     setDemoMode(false);
     setObjectives([]);
     setSegments([]);
+    setSpeakerMatches([]);
     setAnalysis(null);
     setJob(null);
     setCorrectionNotice("");
@@ -152,7 +155,7 @@ export default function App() {
   const startTranscription = async () => {
     if (!audioFile || !rcmFile || !objectives.length) return;
     const authorized = window.confirm(
-      "转录会将标准化后的完整访谈录音上传至讯飞 LFASR 公有云进行转写和说话人分离。请确认你已获准将此录音发送至云端处理。",
+      "转录会将标准化后的完整访谈录音上传至讯飞 LFASR 公有云。如果已登记声纹，还会将每位说话人的一个最长片段（最多 12 秒）发送至讯飞声纹服务查询候选身份。请确认你已获准将录音和相关声纹信息用于云端处理。",
     );
     if (!authorized) return;
     setError(null);
@@ -169,6 +172,7 @@ export default function App() {
         throw new Error("语音识别未返回有效逐字稿。请检查录音内容后重试。");
       }
       setSegments(transcript.segments);
+      setSpeakerMatches(transcript.speaker_matches ?? []);
       setJob({
         job_id: useAuditStore.getState().job?.job_id ?? "",
         status: "completed",
@@ -348,6 +352,7 @@ export default function App() {
             audioElementRef={audioRef}
             segments={segments}
             speakerNames={speakerNames}
+            speakerMatches={speakerMatches}
             disabled={disabled}
             correctionDisabled={demoMode}
             correcting={correcting}

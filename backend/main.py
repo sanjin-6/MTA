@@ -16,8 +16,9 @@ from fastapi.staticfiles import StaticFiles
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import ValidationError
 
-from backend.asr_pipeline import transcribe_audio
+from backend.asr_pipeline import TranscriptionResult, transcribe_audio
 from backend.audio_utils import extract_audio_segment
+from backend import voiceprint_store
 from backend.llm_analyzer import (
     LLMAnalysisError,
     LLMConfigurationError,
@@ -33,6 +34,12 @@ from backend.schemas import (
     TranscriptResponse,
     TranscriptionJobResponse,
     TranscriptSegment,
+    VoiceprintProfile,
+)
+from backend.xfyun_voiceprint import (
+    VoiceprintConfigurationError,
+    VoiceprintError,
+    XfyunVoiceprintClient,
 )
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -91,7 +98,13 @@ async def _run_transcription_job(job_id: str, audio_path: Path) -> None:
 
     try:
         async with _asr_semaphore:
-            segments = await run_in_threadpool(transcribe_audio, audio_path, report_progress)
+            result = await run_in_threadpool(transcribe_audio, audio_path, report_progress)
+        if isinstance(result, TranscriptionResult):
+            segments = result.segments
+            speaker_matches = result.speaker_matches
+        else:
+            segments = result
+            speaker_matches = []
         _publish_job_event(
             job_id,
             TranscriptionJobResponse(
@@ -100,6 +113,7 @@ async def _run_transcription_job(job_id: str, audio_path: Path) -> None:
                 progress=100,
                 message="转录完成",
                 segments=segments,
+                speaker_matches=speaker_matches,
             ),
         )
     except Exception as exc:
@@ -131,7 +145,23 @@ async def _read_upload(upload: UploadFile, maximum_bytes: int) -> bytes:
     return bytes(data)
 
 
-async def _save_audio_upload(upload: UploadFile) -> Path:
+def _ensure_voiceprint_group(client: XfyunVoiceprintClient) -> str:
+    group = voiceprint_store.group_id()
+    if not voiceprint_store.is_group_created():
+        try:
+            client.create_group(group)
+        except VoiceprintError:
+            try:
+                client.query_features(group)
+            except VoiceprintError:
+                raise
+        voiceprint_store.mark_group_created()
+    return group
+
+
+async def _save_audio_upload(
+    upload: UploadFile, maximum_bytes: int = MAX_AUDIO_BYTES
+) -> Path:
     extension = Path(upload.filename or "").suffix.lower()
     if extension not in AUDIO_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Audio must be an MP3, WAV, or M4A file.")
@@ -143,8 +173,11 @@ async def _save_audio_upload(upload: UploadFile) -> Path:
         with handle:
             while chunk := await upload.read(1024 * 1024):
                 size += len(chunk)
-                if size > MAX_AUDIO_BYTES:
-                    raise HTTPException(status_code=413, detail="Audio exceeds the 500 MB upload limit.")
+                if size > maximum_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Audio exceeds the {maximum_bytes // (1024 * 1024)} MB upload limit.",
+                    )
                 handle.write(chunk)
         completed = True
     finally:
@@ -162,6 +195,52 @@ def _workbook_bytes(filename: str | None, content: bytes) -> bytes:
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/voiceprints", response_model=list[VoiceprintProfile])
+async def list_voiceprints() -> list[VoiceprintProfile]:
+    return [VoiceprintProfile(**profile) for profile in voiceprint_store.profiles()]
+
+
+@app.post("/voiceprints", response_model=VoiceprintProfile, status_code=201)
+async def register_voiceprint(
+    file: Annotated[UploadFile, File()],
+    display_name: Annotated[str, Form(min_length=1, max_length=100)],
+) -> VoiceprintProfile:
+    name = display_name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="显示姓名不能为空。")
+    audio_path = await _save_audio_upload(file, maximum_bytes=25 * 1024 * 1024)
+    try:
+        client = XfyunVoiceprintClient()
+        group = await run_in_threadpool(_ensure_voiceprint_group, client)
+        feature_id = voiceprint_store.new_feature_id()
+        await run_in_threadpool(client.register, group, feature_id, name, audio_path)
+        voiceprint_store.add_profile(feature_id, name)
+        return VoiceprintProfile(feature_id=feature_id, display_name=name)
+    except VoiceprintConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except VoiceprintError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        audio_path.unlink(missing_ok=True)
+
+
+@app.delete("/voiceprints/{feature_id}", status_code=204)
+async def delete_voiceprint(feature_id: str) -> Response:
+    if voiceprint_store.profile_name(feature_id) is None:
+        raise HTTPException(status_code=404, detail="声纹档案不存在。")
+    try:
+        client = XfyunVoiceprintClient()
+        await run_in_threadpool(client.delete, voiceprint_store.group_id(), feature_id)
+        voiceprint_store.remove_profile(feature_id)
+    except VoiceprintConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except VoiceprintError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return Response(status_code=204)
 
 
 @app.post("/jobs/transcription", response_model=TranscriptionJobResponse, status_code=202)
@@ -265,8 +344,13 @@ async def preview_rcm(file: Annotated[UploadFile, File()]) -> RCMPreview:
 async def transcribe(file: Annotated[UploadFile, File()]) -> TranscriptResponse:
     audio_path = await _save_audio_upload(file)
     try:
-        segments = await run_in_threadpool(transcribe_audio, audio_path)
-        return TranscriptResponse(segments=segments)
+        result = await run_in_threadpool(transcribe_audio, audio_path)
+        if isinstance(result, TranscriptionResult):
+            return TranscriptResponse(
+                segments=result.segments,
+                speaker_matches=result.speaker_matches,
+            )
+        return TranscriptResponse(segments=result)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:

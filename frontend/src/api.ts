@@ -4,6 +4,7 @@ import type {
   TranscriptionJob,
   TranscriptSegment,
   TranscriptResponse,
+  VoiceprintProfile,
 } from "./types";
 
 async function fetchResponse(path: string, init?: RequestInit): Promise<Response> {
@@ -45,6 +46,43 @@ export function previewRCM(file: File): Promise<{ objectives: RCMObjective[] }> 
   return request("/rcm/preview", { method: "POST", body });
 }
 
+export function listVoiceprints(): Promise<VoiceprintProfile[]> {
+  return request("/voiceprints");
+}
+
+export function registerVoiceprint(
+  displayName: string,
+  file: File,
+): Promise<VoiceprintProfile> {
+  const body = new FormData();
+  body.append("display_name", displayName);
+  body.append("file", file);
+  return request("/voiceprints", { method: "POST", body });
+}
+
+export async function deleteVoiceprint(featureId: string): Promise<void> {
+  const response = await fetchResponse(`/voiceprints/${encodeURIComponent(featureId)}`, {
+    method: "DELETE",
+  });
+  if (!response.ok) {
+    let message = `删除声纹档案失败（HTTP ${response.status}）`;
+    try {
+      const payload: unknown = await response.json();
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "detail" in payload &&
+        typeof payload.detail === "string"
+      ) {
+        message = payload.detail;
+      }
+    } catch {
+      // Keep the HTTP status message when the response is not JSON.
+    }
+    throw new Error(message);
+  }
+}
+
 export function correctTranscript(
   segments: TranscriptSegment[],
 ): Promise<TranscriptResponse> {
@@ -80,7 +118,10 @@ export async function transcribeWithProgress(
       const update = JSON.parse(event.data) as TranscriptionJob;
       onProgress(update);
       if (update.status === "completed") {
-        finish(() => resolve({ segments: update.segments ?? [] }));
+        finish(() => resolve({
+          segments: update.segments ?? [],
+          speaker_matches: update.speaker_matches ?? [],
+        }));
       } else if (update.status === "failed") {
         finish(() => reject(new Error(update.error || update.message)));
       }
@@ -93,7 +134,10 @@ export async function transcribeWithProgress(
         .then((latest) => {
           onProgress(latest);
           if (latest.status === "completed") {
-            finish(() => resolve({ segments: latest.segments ?? [] }));
+            finish(() => resolve({
+              segments: latest.segments ?? [],
+              speaker_matches: latest.speaker_matches ?? [],
+            }));
           } else {
             finish(() =>
               reject(new Error(latest.error || "与转录进度服务的连接中断，请重试。")),

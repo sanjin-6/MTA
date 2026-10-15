@@ -14,6 +14,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 
 import type { RCMObjective, TranscriptionJob } from "../types";
+import VoiceprintManager from "./VoiceprintManager";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -197,10 +198,12 @@ export default function StepOneUpload({
         )}
         {!demoMode && (
           <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900">
-            标准化后的完整访谈音频会上传至讯飞 LFASR 公有云进行转写和说话人分离；转写文本会发送至配置的 Qwen3.5-Plus 或 OpenAI 服务进行 RCM 分析。请仅上传已获准发送至这些云端服务的录音与文本。
+            标准化后的完整访谈音频会上传至讯飞 LFASR 公有云进行转写和说话人分离；若登记了声纹，每位说话人的最长片段（最多 12 秒）也会发送至讯飞声纹服务查询候选身份。转写文本会发送至配置的 Qwen3.5-Plus 或 OpenAI 服务进行 RCM 分析。请仅上传已获准用于这些云端处理的录音、声纹样本与文本。
           </p>
         )}
       </section>
+
+      {!demoMode && <VoiceprintManager />}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
         <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">

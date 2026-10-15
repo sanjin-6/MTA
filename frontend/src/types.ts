@@ -14,6 +14,18 @@ export interface TranscriptSegment {
 
 export interface TranscriptResponse {
   segments: TranscriptSegment[];
+  speaker_matches?: SpeakerMatch[];
+}
+
+export interface SpeakerMatch {
+  speaker_id: string;
+  candidate_name: string;
+  score: number;
+}
+
+export interface VoiceprintProfile {
+  feature_id: string;
+  display_name: string;
 }
 
 export interface RCMRowAnalysis {
@@ -39,5 +51,6 @@ export interface TranscriptionJob {
   progress: number;
   message: string;
   segments?: TranscriptSegment[] | null;
+  speaker_matches?: SpeakerMatch[];
   error?: string | null;
 }

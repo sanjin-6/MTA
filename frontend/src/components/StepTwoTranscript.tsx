@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import type { RefObject } from "react";
 
-import type { TranscriptSegment } from "../types";
+import type { SpeakerMatch, TranscriptSegment } from "../types";
 import { formatTimestamp } from "../workflow";
 
 const speakerOptions: Record<string, string[]> = {
@@ -25,6 +25,7 @@ export default function StepTwoTranscript({
   audioElementRef,
   segments,
   speakerNames,
+  speakerMatches,
   disabled,
   correctionDisabled,
   correcting,
@@ -41,6 +42,7 @@ export default function StepTwoTranscript({
   audioElementRef: RefObject<HTMLAudioElement | null>;
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
+  speakerMatches: SpeakerMatch[];
   disabled: boolean;
   correctionDisabled: boolean;
   correcting: boolean;
@@ -53,6 +55,7 @@ export default function StepTwoTranscript({
   onNext: () => void;
 }) {
   const speakerIds = Array.from(new Set(segments.map((segment) => segment.speaker_id))).sort();
+  const matchesBySpeaker = new Map(speakerMatches.map((match) => [match.speaker_id, match]));
 
   return (
     <div className="space-y-6">
@@ -75,6 +78,7 @@ export default function StepTwoTranscript({
             {speakerIds.map((speakerId, index) => {
               const options = speakerOptions[speakerId] ?? [];
               const selected = speakerNames[speakerId] || speakerId;
+              const candidate = matchesBySpeaker.get(speakerId);
               return (
                 <label key={speakerId} className="flex items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                   <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-full ${index % 2 ? "bg-violet-100 text-violet-700" : "bg-blue-100 text-blue-700"}`}>
@@ -92,6 +96,24 @@ export default function StepTwoTranscript({
                       {!options.includes(selected) && <option value={selected}>{selected}</option>}
                       {options.map((name) => <option key={name} value={name}>{name}</option>)}
                     </select>
+                    {candidate && (
+                      <div className="mt-2 rounded-md border border-violet-200 bg-violet-50 px-2.5 py-2">
+                        <p className="text-xs text-violet-900">
+                          声纹候选：<strong>{candidate.candidate_name}</strong>
+                          <span className="ml-1 text-violet-700">· 相似度 {Math.round(candidate.score * 100)}%</span>
+                        </p>
+                        {selected !== candidate.candidate_name && (
+                          <button
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => onSpeakerChange(speakerId, candidate.candidate_name)}
+                            className="mt-1 text-xs font-semibold text-violet-800 underline underline-offset-2 disabled:opacity-50"
+                          >
+                            确认并绑定此身份
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </span>
                 </label>
               );
