@@ -80,7 +80,8 @@ def _client_settings() -> tuple[str, str, str | None, str]:
 def _validate_analysis(
     analysis: RCMRootAnalysis, objectives: list[RCMObjective]
 ) -> RCMRootAnalysis:
-    expected = {objective.objective_no for objective in objectives}
+    expected_in_order = [objective.objective_no for objective in objectives]
+    expected = set(expected_in_order)
     returned = [result.objective_no for result in analysis.results]
     duplicates = sorted(identifier for identifier, count in Counter(returned).items() if count > 1)
     unknown = sorted(set(returned) - expected)
@@ -92,6 +93,8 @@ def _validate_analysis(
         problems.append("unknown identifiers: " + ", ".join(unknown))
     if missing:
         problems.append("missing identifiers: " + ", ".join(missing))
+    if not problems and returned != expected_in_order:
+        problems.append("results are not in the original RCM order")
     if problems:
         raise LLMAnalysisError("The model returned an incomplete or invalid RCM mapping (" + "; ".join(problems) + ").")
     return analysis
@@ -112,29 +115,37 @@ def analyze_rcm(
         for objective in objectives
     ]
     prompt = (
-        "For each supplied RCM control objective, analyze the interview in two stages. "
-        "Stage 1: use the control objective and key procedure to find and classify the relevant "
-        "interview evidence into the actual current control activities and their frequency. "
-        "Describe only activities the interview supports; do not treat the intended control "
-        "objective as proof that the control is actually performed. Record a frequency only "
-        "when the interview states or clearly supports it; otherwise use '未提及'. "
-        "Stage 2: compare those evidenced activities and frequency with the control objective "
-        "to describe the control gap and assess whether the evidence demonstrates a control "
-        "deficiency. A missing mention or missing evidence in the interview is not by itself "
-        "proof of a deficiency: explain the evidence gap, but set deficiency to '无' and "
-        "is_deficiency to false unless the interview provides affirmative evidence of a design "
-        "or operating failure. Keep the gap, deficiency, and walkthrough summary distinct. "
-        "Cite the supporting interview timestamps for both the activities and any identified "
-        "gap or deficiency. Return exactly one result for every objective and preserve each "
-        "objective_no exactly. "
-        "Return only valid JSON, without Markdown or commentary, using exactly this structure: "
+        "你是港资／外资企业内审工作底稿助理。请严格按以下四步处理访谈逐字稿："
+        "1）先阅读完整逐字稿；2）依照输入 RCM 的原始顺序，逐条对照 Control objective "
+        "及 Key Procedure，将逐字稿中有直接证据支持的内容归类至 Current Control Activities "
+        "及 Frequency of control activities；3）结合已提取的活动和频率与控制目标比较，识别"
+        "有访谈证据支持的控制差距及 Deficiency；4）填写 Walkthrough document 和 Reference。"
+        "必须遵守以下证据及空值规则：所有判断只能依据访谈逐字稿，RCM 目标和程序只用于"
+        "确定匹配范围，不能当作企业实际执行控制的证据。Current Control Activities 应客观"
+        "摘录或忠实概述受访者明确描述的现行做法，不得补充逐字稿没有提及的审批、复核、"
+        "文件或系统控制；Frequency 只填写逐字稿明确说明的频率（如每月、每年、按需、单次、"
+        "季度），未说明则填空字串，不得推断。若逐字稿完全没有提及与某控制目标相关的信息，"
+        "Current Control Activities、Frequency、Walkthrough document、Control gap、"
+        "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若有相关控制信息，"
+        "但访谈没有明确证明缺陷，Deficiency 填「无」，is_deficiency 填 false；不得把访谈"
+        "未提及、证据不足或无法核实本身判为缺陷。只有访谈明确证明控制不存在、未执行、"
+        "执行不完整或未按访谈所述频率执行时，才填写具体 Deficiency 并将 is_deficiency 设为"
+        "true；Control gap 只描述访谈证据明确显示的实际差异。Walkthrough document 应以"
+        "繁体中文简洁记录访谈所述的流程/执行方式，不增加未提及事实。Reference 只引用逐字稿"
+        "中可用的时间戳区间；没有可用时间戳则留空，不得编造引用。所有文字字段使用繁体中文"
+        "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
+        f"必须恰好输出 {len(objectives)} 条结果，一条 Control objective 对应一条，保持输入"
+        "顺序、objective_no 原值不变，不得合并、遗漏或重复。只返回有效 JSON，不要 Markdown "
+        "或说明，格式如下："
         '{"results":[{"objective_no":"exact RCM identifier",'
         '"current_control_activities":"string","control_frequency":"string",'
         '"walkthrough_document":"string","control_gap":"string","deficiency":"string",'
-        '"is_deficiency":false,"reference":"string"}]}. '
-        "Include every listed field for every objective. Use strings for all fields except "
-        "is_deficiency, which must be a JSON boolean. Keep each field concise, factual, "
-        "and directly usable in the corresponding RCM workbook column.\n\n"
+        '"is_deficiency":false,"reference":"string"}]}. 所有文字字段均必须存在且为字串；'
+        "没有适用内容时使用空字串，不要填写「未提及」或自行添加解释；is_deficiency 必须为 "
+        "JSON 布林值。字段分别对应 RCM 表格的 Current Control Activities、Frequency of "
+        "control activities、Walkthrough document、Control gap noted in walkthough document "
+        "screening、Deficiency、Reference with issue log；Control objective 由原始 RCM "
+        "保留，不得改写。\n\n"
         f"<rcm_objectives>\n{json.dumps(objective_context, ensure_ascii=False)}\n"
         f"</rcm_objectives>\n\n<interview_transcript>\n{transcript}\n"
         "</interview_transcript>"

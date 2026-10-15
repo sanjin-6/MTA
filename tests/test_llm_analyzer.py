@@ -18,13 +18,13 @@ from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
 def _result(objective_no: str) -> RCMRowAnalysis:
     return RCMRowAnalysis(
         objective_no=objective_no,
-        current_control_activities="未提及",
-        control_frequency="未提及",
-        walkthrough_document="未提供相关证据。",
-        control_gap="无法根据访谈确认。",
-        deficiency="无",
+        current_control_activities="",
+        control_frequency="",
+        walkthrough_document="",
+        control_gap="",
+        deficiency="",
         is_deficiency=False,
-        reference="无",
+        reference="",
     )
 
 
@@ -72,6 +72,24 @@ def test_rejects_duplicate_objective_results() -> None:
 
     with pytest.raises(LLMAnalysisError, match="duplicate identifiers: 1"):
         _validate_analysis(RCMRootAnalysis(results=[_result("1"), _result("1")]), objectives)
+
+
+def test_rejects_results_not_in_rcm_order() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no=identifier,
+            control_objective=identifier,
+            key_procedure="",
+            worksheet_row=index,
+        )
+        for index, identifier in enumerate(("1", "2"), start=2)
+    ]
+
+    with pytest.raises(LLMAnalysisError, match="not in the original RCM order"):
+        _validate_analysis(
+            RCMRootAnalysis(results=[_result("2"), _result("1")]),
+            objectives,
+        )
 
 
 def test_qwen_settings_use_dashscope_key_and_openai_compatible_endpoint(
@@ -137,9 +155,11 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"results"' in captured["messages"][1]["content"]
     assert '"current_control_activities"' in captured["messages"][1]["content"]
     assert '"is_deficiency":false' in captured["messages"][1]["content"]
-    assert "analyze the interview in two stages" in captured["messages"][1]["content"]
-    assert "A missing mention or missing evidence" in captured["messages"][1]["content"]
-    assert "unless the interview provides affirmative evidence" in captured["messages"][1]["content"]
+    assert "访谈逐字稿" in captured["messages"][1]["content"]
+    assert "未提及、证据不足或无法核实本身判为缺陷" in captured["messages"][1]["content"]
+    assert "全部填空字串" in captured["messages"][1]["content"]
+    assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
+    assert "繁体中文" in captured["messages"][1]["content"]
 
 
 def test_openai_analysis_keeps_structured_outputs(
