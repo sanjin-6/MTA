@@ -55,7 +55,7 @@ function FindingCard({
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-500">控制目标 {result.objective_no}</span>
               <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${badge}`}>
-                {!result.is_deficiency ? "控制有效" : medium ? "一般缺陷" : "重大缺陷"}
+                {!result.is_deficiency ? "未识别到明确缺陷" : "识别到缺陷"}
               </span>
               {confirmed && <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-2 py-1 text-[11px] font-semibold text-blue-800"><Check size={12} />已复核</span>}
             </div>

@@ -88,8 +88,8 @@ Set-Location ..
 - 转录任务先使用 FFmpeg 标准化音频，然后调用讯飞 LFASR 异步接口；讯飞任务可能需要较长时间，后端按 20 秒间隔轮询，最长等待 5 小时。
 - 可在第一步登记/删除声纹档案；启用档案后，对每位说话人最长的一个片段（最多 12 秒）调用讯飞 `searchFea` 1:N 查询。候选仅作辅助，需人工确认后才映射姓名。
 - `POST /transcript/correct` 可选地校对逐字稿文本。接口拒绝模型更改片段数量、说话人或时间戳。
-- RCM 解析查找工作簿中的 `Control objective` 和 `Key Procedure` 表头。
-- 导出按工作簿布局回填 H（走访记录）、I（控制差距）、J（缺陷）和 K（引用），保留其余原始工作簿结构；缺陷单元格会添加淡红色标记。
+- RCM 解析读取 `Control objective No.`（若无则从目标文字提取编号）、`Control objective` 和 `Key Procedure`；分析逐项目标将访谈证据归类到现行控制活动与控制频率，再比较目标与实际做法识别控制差距及有证据支持的缺陷。
+- 对含有对应表头的工作簿，导出按列名分别回填 `Current Control Activities`、`Frequency of control activities`、`Walkthrough document`、控制差距、`Deficiency` 和 `Reference`；旧模板仍兼容 H-K 合并/分列布局。缺陷单元格会添加淡红色标记。
 - RCM 目标缺失、重复或分析结果不完整时不会导出部分底稿。
 
 ## 测试与构建

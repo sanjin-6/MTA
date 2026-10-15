@@ -17,7 +17,14 @@ class _RCMLayout:
     sheet_name: str
     header_row: int
     objective_column: int
+    identifier_column: int | None
     procedure_column: int | None
+    activity_column: int | None
+    frequency_column: int | None
+    walkthrough_column: int | None
+    gap_column: int | None
+    deficiency_column: int | None
+    reference_column: int | None
 
 
 def _normalize_header(value: object) -> str:
@@ -44,13 +51,29 @@ def _find_layout(workbook: Workbook) -> _RCMLayout:
     for worksheet in workbook.worksheets:
         for row_number in range(1, min(worksheet.max_row, 50) + 1):
             objective_column = None
+            identifier_column = None
             procedure_column = None
+            output_columns: dict[str, int] = {}
             for column_number in range(1, worksheet.max_column + 1):
                 header = _normalize_header(worksheet.cell(row_number, column_number).value)
-                if "controlobjective" in header:
+                if header in {"controlobjectiveno", "objectiveno"}:
+                    identifier_column = column_number
+                elif header in {"controlobjective", "controlobjectives"}:
                     objective_column = column_number
-                if "keyprocedure" in header:
+                elif header == "keyprocedure":
                     procedure_column = column_number
+                elif header == "currentcontrolactivities":
+                    output_columns["activity"] = column_number
+                elif header == "frequencyofcontrolactivities":
+                    output_columns["frequency"] = column_number
+                elif header == "walkthroughdocument":
+                    output_columns["walkthrough"] = column_number
+                elif header.startswith("controlgapnoted"):
+                    output_columns["gap"] = column_number
+                elif header == "deficiency":
+                    output_columns["deficiency"] = column_number
+                elif header.startswith("reference"):
+                    output_columns["reference"] = column_number
             if objective_column is not None:
                 if procedure_column is None:
                     raise ValueError(
@@ -60,7 +83,14 @@ def _find_layout(workbook: Workbook) -> _RCMLayout:
                     sheet_name=worksheet.title,
                     header_row=row_number,
                     objective_column=objective_column,
+                    identifier_column=identifier_column,
                     procedure_column=procedure_column,
+                    activity_column=output_columns.get("activity"),
+                    frequency_column=output_columns.get("frequency"),
+                    walkthrough_column=output_columns.get("walkthrough"),
+                    gap_column=output_columns.get("gap"),
+                    deficiency_column=output_columns.get("deficiency"),
+                    reference_column=output_columns.get("reference"),
                 )
 
     raise ValueError(
@@ -85,7 +115,14 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
 
     for row_number in range(layout.header_row + 1, worksheet.max_row + 1):
         raw_objective = worksheet.cell(row_number, layout.objective_column).value
-        objective_no = _objective_identifier(raw_objective)
+        raw_identifier = (
+            worksheet.cell(row_number, layout.identifier_column).value
+            if layout.identifier_column is not None
+            else None
+        )
+        objective_no = _objective_identifier(raw_identifier) or _objective_identifier(
+            raw_objective
+        )
         if not objective_no:
             continue
         if objective_no in seen_identifiers:
@@ -132,19 +169,49 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             + ", ".join(sorted(missing_identifiers))
         )
 
+    has_dedicated_output_columns = any(
+        column is not None
+        for column in (
+            layout.activity_column,
+            layout.frequency_column,
+            layout.walkthrough_column,
+            layout.gap_column,
+            layout.deficiency_column,
+            layout.reference_column,
+        )
+    )
+
     for objective_no, result in result_by_identifier.items():
         row_number = row_by_identifier[objective_no]
-        worksheet.cell(row_number, 8).value = (
-            f"当前控制活动：{result.current_control_activities}\n"
-            f"控制频率：{result.control_frequency}\n"
-            f"走访记录：{result.walkthrough_document}"
-        )
-        worksheet.cell(row_number, 9).value = result.control_gap
-        deficiency_cell = worksheet.cell(row_number, 10)
-        deficiency_cell.value = result.deficiency
-        worksheet.cell(row_number, 11).value = result.reference
+        if has_dedicated_output_columns:
+            values = (
+                (layout.activity_column, result.current_control_activities),
+                (layout.frequency_column, result.control_frequency),
+                (layout.walkthrough_column, result.walkthrough_document),
+                (layout.gap_column, result.control_gap),
+                (layout.deficiency_column, result.deficiency),
+                (layout.reference_column, result.reference),
+            )
+            for column, value in values:
+                if column is not None:
+                    worksheet.cell(row_number, column).value = value
+            deficiency_cell = (
+                worksheet.cell(row_number, layout.deficiency_column)
+                if layout.deficiency_column is not None
+                else None
+            )
+        else:
+            worksheet.cell(row_number, 8).value = (
+                f"当前控制活动：{result.current_control_activities}\n"
+                f"控制频率：{result.control_frequency}\n"
+                f"走访记录：{result.walkthrough_document}"
+            )
+            worksheet.cell(row_number, 9).value = result.control_gap
+            worksheet.cell(row_number, 10).value = result.deficiency
+            worksheet.cell(row_number, 11).value = result.reference
+            deficiency_cell = worksheet.cell(row_number, 10)
 
-        if result.is_deficiency:
+        if result.is_deficiency and deficiency_cell is not None:
             deficiency_cell.fill = PatternFill(fill_type="solid", fgColor="FADBD8")
             font = copy(deficiency_cell.font)
             font.bold = True

@@ -112,19 +112,29 @@ def analyze_rcm(
         for objective in objectives
     ]
     prompt = (
-        "Analyze the interview against every supplied RCM control objective. "
-        "Return exactly one result for every objective and preserve each objective_no exactly. "
-        "Use only evidence in the interview. Do not infer that a control failed merely because "
-        "the transcript does not mention it; state that evidence was not provided in the gap "
-        "when appropriate. Set deficiency to '无' and is_deficiency to false unless the evidence "
-        "supports an actual control deficiency. Include relevant timestamps in reference. "
+        "For each supplied RCM control objective, analyze the interview in two stages. "
+        "Stage 1: use the control objective and key procedure to find and classify the relevant "
+        "interview evidence into the actual current control activities and their frequency. "
+        "Describe only activities the interview supports; do not treat the intended control "
+        "objective as proof that the control is actually performed. Record a frequency only "
+        "when the interview states or clearly supports it; otherwise use '未提及'. "
+        "Stage 2: compare those evidenced activities and frequency with the control objective "
+        "to describe the control gap and assess whether the evidence demonstrates a control "
+        "deficiency. A missing mention or missing evidence in the interview is not by itself "
+        "proof of a deficiency: explain the evidence gap, but set deficiency to '无' and "
+        "is_deficiency to false unless the interview provides affirmative evidence of a design "
+        "or operating failure. Keep the gap, deficiency, and walkthrough summary distinct. "
+        "Cite the supporting interview timestamps for both the activities and any identified "
+        "gap or deficiency. Return exactly one result for every objective and preserve each "
+        "objective_no exactly. "
         "Return only valid JSON, without Markdown or commentary, using exactly this structure: "
         '{"results":[{"objective_no":"exact RCM identifier",'
         '"current_control_activities":"string","control_frequency":"string",'
         '"walkthrough_document":"string","control_gap":"string","deficiency":"string",'
         '"is_deficiency":false,"reference":"string"}]}. '
         "Include every listed field for every objective. Use strings for all fields except "
-        "is_deficiency, which must be a JSON boolean.\n\n"
+        "is_deficiency, which must be a JSON boolean. Keep each field concise, factual, "
+        "and directly usable in the corresponding RCM workbook column.\n\n"
         f"<rcm_objectives>\n{json.dumps(objective_context, ensure_ascii=False)}\n"
         f"</rcm_objectives>\n\n<interview_transcript>\n{transcript}\n"
         "</interview_transcript>"

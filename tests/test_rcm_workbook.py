@@ -24,6 +24,42 @@ def _workbook_bytes() -> bytes:
     return output.getvalue()
 
 
+def _provided_template_bytes() -> bytes:
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.append(
+        [
+            "Procedure",
+            "Key Procedure",
+            "Control objective No.",
+            "Control objective",
+            "Current Control Activities",
+            "Frequency of control activities",
+            "Walkthrough document",
+            "Control gap noted in walkthough document screening",
+            "Deficiency",
+            "Reference with issue log",
+        ]
+    )
+    worksheet.append(
+        [
+            "B1",
+            "Bank reconciliation",
+            1,
+            "Bank accounts are reconciled and independently reviewed.",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ]
+    )
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
 def _analysis() -> RCMRootAnalysis:
     return RCMRootAnalysis(
         results=[
@@ -59,6 +95,48 @@ def test_reads_objectives_from_detected_headers() -> None:
         ("2", 3),
     ]
     assert objectives[0].key_procedure == "Monthly reconciliation"
+
+
+def test_reads_separate_objective_number_and_text_from_provided_template() -> None:
+    objectives = read_rcm_objectives(_provided_template_bytes())
+
+    assert len(objectives) == 1
+    assert objectives[0].objective_no == "1"
+    assert objectives[0].control_objective == (
+        "Bank accounts are reconciled and independently reviewed."
+    )
+    assert objectives[0].key_procedure == "Bank reconciliation"
+
+
+def test_exports_to_matching_columns_in_provided_template() -> None:
+    analysis = RCMRootAnalysis(
+        results=[
+            RCMRowAnalysis(
+                objective_no="1",
+                current_control_activities="财务人员每月编制银行对账，经理复核。",
+                control_frequency="每月",
+                walkthrough_document="受访者说明每月完成对账并由经理复核。",
+                control_gap="无",
+                deficiency="无",
+                is_deficiency=False,
+                reference="00:01:10-00:01:25",
+            )
+        ]
+    )
+
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    worksheet = load_workbook(BytesIO(exported))["Sheet"]
+
+    assert worksheet["C2"].value == 1
+    assert worksheet["D2"].value == (
+        "Bank accounts are reconciled and independently reviewed."
+    )
+    assert worksheet["E2"].value == "财务人员每月编制银行对账，经理复核。"
+    assert worksheet["F2"].value == "每月"
+    assert worksheet["G2"].value == "受访者说明每月完成对账并由经理复核。"
+    assert worksheet["H2"].value == "无"
+    assert worksheet["I2"].value == "无"
+    assert worksheet["J2"].value == "00:01:10-00:01:25"
 
 
 def test_export_preserves_template_and_highlights_deficiency() -> None:

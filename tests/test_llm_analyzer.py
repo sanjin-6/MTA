@@ -137,6 +137,9 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"results"' in captured["messages"][1]["content"]
     assert '"current_control_activities"' in captured["messages"][1]["content"]
     assert '"is_deficiency":false' in captured["messages"][1]["content"]
+    assert "analyze the interview in two stages" in captured["messages"][1]["content"]
+    assert "A missing mention or missing evidence" in captured["messages"][1]["content"]
+    assert "unless the interview provides affirmative evidence" in captured["messages"][1]["content"]
 
 
 def test_openai_analysis_keeps_structured_outputs(
