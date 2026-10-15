@@ -35,7 +35,13 @@ python -m pip install -r requirements-dev.txt
 python -m pip install -r requirements-asr.txt
 ```
 
-CAM++ 对每个 VAD 语音片段提取声纹向量，再按平均连接层次聚类生成本次录音内的匿名说话人编号。相似度阈值默认是 `0.7`，可通过 `AUDIT_SPEAKER_SIMILARITY_THRESHOLD` 调整；请用目标录音类型评估并校准，编号不是已验证的真实身份。FFmpeg 负责音频标准化、切片和音频片段播放。安装或修改 FFmpeg 环境变量后，请重启 FastAPI。
+CAM++ 对每个 VAD 语音片段提取声纹向量，再按平均连接层次聚类生成本次录音内的匿名说话人编号。若已知录音中的说话人数，建议在启动 API 前设置 `AUDIT_SPEAKER_COUNT`，例如两人访谈设置为 `2`，使聚类按已知人数约束：
+
+```powershell
+$env:AUDIT_SPEAKER_COUNT = "2"
+```
+
+未设置时，使用余弦距离阈值（默认 `0.7`，可通过 `AUDIT_SPEAKER_SIMILARITY_THRESHOLD` 调整）自动聚类。过短或噪声片段的声纹可能不稳定，阈值和人数应结合目标录音评估；编号不是已验证的真实身份。FFmpeg 负责音频标准化、切片和音频片段播放。安装或修改 FFmpeg 环境变量后，请重启 FastAPI。
 
 ## 配置 LLM
 

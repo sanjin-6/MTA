@@ -118,7 +118,9 @@ def _embedding_from_result(result: Any) -> list[float]:
 
 
 def _speaker_labels(
-    embeddings: list[list[float]], similarity_threshold: float
+    embeddings: list[list[float]],
+    similarity_threshold: float,
+    speaker_count: int | None = None,
 ) -> list[int]:
     if not embeddings:
         return []
@@ -138,11 +140,19 @@ def _speaker_labels(
     distances = pdist(embeddings, metric="cosine")
     if not all(math.isfinite(float(distance)) for distance in distances):
         raise RuntimeError("CAM++ produced invalid distances between speaker embeddings.")
-    clusters = fcluster(
-        linkage(distances, method="average"),
-        t=1 - similarity_threshold,
-        criterion="distance",
-    )
+    tree = linkage(distances, method="average")
+    if speaker_count is None:
+        clusters = fcluster(
+            tree,
+            t=1 - similarity_threshold,
+            criterion="distance",
+        )
+    else:
+        clusters = fcluster(
+            tree,
+            t=min(speaker_count, len(embeddings)),
+            criterion="maxclust",
+        )
     labels: dict[int, int] = {}
     return [labels.setdefault(int(cluster), len(labels)) for cluster in clusters]
 
@@ -163,6 +173,19 @@ def _speaker_similarity_threshold() -> float:
             "AUDIT_SPEAKER_SIMILARITY_THRESHOLD must be a number between 0 and 1."
         )
     return threshold
+
+
+def _configured_speaker_count() -> int | None:
+    raw_value = os.getenv("AUDIT_SPEAKER_COUNT", "").strip()
+    if not raw_value:
+        return None
+    try:
+        speaker_count = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError("AUDIT_SPEAKER_COUNT must be a positive integer.") from exc
+    if speaker_count < 1:
+        raise RuntimeError("AUDIT_SPEAKER_COUNT must be a positive integer.")
+    return speaker_count
 
 
 def transcribe_audio(
@@ -197,7 +220,11 @@ def transcribe_audio(
                     batch_size=1,
                 )
                 embeddings.append(_embedding_from_result(embedding_result))
-            labels = _speaker_labels(embeddings, _speaker_similarity_threshold())
+            labels = _speaker_labels(
+                embeddings,
+                _speaker_similarity_threshold(),
+                _configured_speaker_count(),
+            )
             if progress_callback:
                 progress_callback(
                     60,

@@ -9,6 +9,7 @@ from backend.asr_pipeline import (
     _load_speaker_model,
     _load_vad_model,
     _speaker_labels,
+    _configured_speaker_count,
     _speech_regions_from_vad_result,
 )
 from backend.schemas import TranscriptSegment
@@ -99,6 +100,39 @@ def test_clusters_similar_embeddings_into_anonymous_speaker_ids() -> None:
     assert labels[0] != labels[2]
 
 
+def test_clusters_to_configured_number_of_speakers() -> None:
+    embeddings = [
+        [1.0, 0.0],
+        [0.99, 0.01],
+        [0.0, 1.0],
+        [0.01, 0.99],
+        [0.7, 0.7],
+        [0.69, 0.71],
+    ]
+
+    labels = _speaker_labels(
+        embeddings,
+        similarity_threshold=0.99,
+        speaker_count=2,
+    )
+
+    assert len(set(labels)) == 2
+    assert labels[0] == labels[1]
+    assert labels[2] == labels[3]
+
+
+def test_reads_optional_known_speaker_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUDIT_SPEAKER_COUNT", "2")
+    assert _configured_speaker_count() == 2
+
+    monkeypatch.setenv("AUDIT_SPEAKER_COUNT", "")
+    assert _configured_speaker_count() is None
+
+    monkeypatch.setenv("AUDIT_SPEAKER_COUNT", "many")
+    with pytest.raises(RuntimeError, match="positive integer"):
+        _configured_speaker_count()
+
+
 def test_rejects_transcript_segments_with_reversed_timestamps() -> None:
     with pytest.raises(ValueError, match="must not precede"):
         TranscriptSegment(start=5, end=4, speaker_id="Speaker 0", text="发言")
@@ -146,7 +180,9 @@ def test_transcribes_each_vad_clip_and_keeps_speaker_and_timing_binding(
     monkeypatch.setattr(asr_pipeline, "_load_speaker_model", lambda: FakeSpeaker())
     monkeypatch.setattr(asr_pipeline, "extract_audio_segment_to_file", extract_clip)
     monkeypatch.setattr(asr_pipeline, "transcribe_qwen_audio", fake_qwen)
-    monkeypatch.setattr(asr_pipeline, "_speaker_labels", lambda vectors, threshold: [0, 1])
+    monkeypatch.setattr(
+        asr_pipeline, "_speaker_labels", lambda vectors, threshold, count: [0, 1]
+    )
 
     progress: list[tuple[int, str]] = []
     segments = asr_pipeline.transcribe_audio(
