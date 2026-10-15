@@ -221,7 +221,7 @@ class XfyunLFASRClient:
                 self._post(
                     "upload",
                     {"task_id": task_id, "slice_id": _slice_id(index)},
-                    files={"content": (None, chunk, "application/octet-stream")},
+                    files={"content": ("content", chunk, "application/octet-stream")},
                 )
                 uploaded += len(chunk)
                 index += 1

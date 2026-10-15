@@ -154,7 +154,7 @@ def test_uploads_audio_polls_and_maps_cloud_result(
     assert prepare_data["role_type"] == "1"
     upload_call = calls[1]
     assert upload_call["data"]["slice_id"] == "aaaaaaaaaa"
-    assert upload_call["files"]["content"][1] == b"x" * 100
+    assert upload_call["files"]["content"] == ("content", b"x" * 100, "application/octet-stream")
     assert segments == [
         TranscriptSegment(start=0, end=1.2, speaker_id="Speaker 1", text="完成")
     ]
