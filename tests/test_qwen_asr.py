@@ -37,8 +37,35 @@ def test_sends_wav_clip_to_configured_qwen_asr_model(
     request = captured["request"]
     assert isinstance(request, dict)
     assert request["model"] == "qwen3-asr-flash"
-    audio_url = request["messages"][0]["content"][0]["audio_url"]["url"]
-    assert audio_url == "data:audio/wav;base64," + base64.b64encode(b"wav-clip").decode()
+    audio_input = request["messages"][0]["content"][0]
+    assert audio_input["type"] == "input_audio"
+    assert audio_input["input_audio"]["data"] == (
+        "data:audio/wav;base64," + base64.b64encode(b"wav-clip").decode()
+    )
+
+
+def test_includes_dashscope_error_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeAPIError(qwen_asr.OpenAIError):
+        status_code = 400
+        body = {"error": {"code": "invalid_parameter", "message": "input audio format unsupported"}}
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        def create(self, **kwargs: object) -> object:
+            raise FakeAPIError("bad request")
+
+    monkeypatch.setattr(qwen_asr, "OpenAI", FakeClient)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+
+    with pytest.raises(
+        qwen_asr.QwenASRError,
+        match="HTTP 400: input audio format unsupported",
+    ):
+        qwen_asr.transcribe_qwen_audio(b"wav")
 
 
 def test_requires_dashscope_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

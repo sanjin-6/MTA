@@ -15,6 +15,29 @@ class QwenASRError(RuntimeError):
     pass
 
 
+def _provider_error_message(exc: OpenAIError) -> str:
+    status_code = getattr(exc, "status_code", None)
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict):
+            message = error.get("message") or error.get("code")
+        else:
+            message = error
+    else:
+        message = None
+
+    if isinstance(message, str) and message.strip():
+        detail = " ".join(message.split())[:400]
+    elif status_code is not None:
+        detail = "The provider did not include an error description."
+    else:
+        detail = f"Connection failed ({type(exc).__name__})."
+    if status_code is not None:
+        return f"HTTP {status_code}: {detail}"
+    return detail
+
+
 def transcribe_qwen_audio(audio: bytes) -> str:
     api_key = os.getenv("DASHSCOPE_API_KEY")
     if not api_key:
@@ -40,8 +63,10 @@ def transcribe_qwen_audio(audio: bytes) -> str:
                     "role": "user",
                     "content": [
                         {
-                            "type": "audio_url",
-                            "audio_url": {"url": f"data:audio/wav;base64,{audio_data}"},
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": f"data:audio/wav;base64,{audio_data}",
+                            },
                         }
                     ],
                 }
@@ -49,10 +74,10 @@ def transcribe_qwen_audio(audio: bytes) -> str:
         )
         text = response.choices[0].message.content
     except OpenAIError as exc:
-        logger.error("Qwen audio transcription failed (%s).", type(exc).__name__)
+        detail = _provider_error_message(exc)
+        logger.error("Qwen audio transcription failed: %s", detail)
         raise QwenASRError(
-            "Qwen3-ASR-Flash could not transcribe an audio clip. "
-            "Check DashScope service availability and API configuration."
+            f"Qwen3-ASR-Flash could not transcribe an audio clip. {detail}"
         ) from exc
     except (IndexError, AttributeError, TypeError) as exc:
         raise QwenASRError(
