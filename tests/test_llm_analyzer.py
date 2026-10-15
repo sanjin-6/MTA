@@ -84,7 +84,7 @@ def test_qwen_settings_use_dashscope_key_and_openai_compatible_endpoint(
         "qwen",
         "test-key",
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        "qwen-max",
+        "qwen3.5-plus",
     )
 
 
@@ -94,7 +94,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
     monkeypatch.setenv("DASHSCOPE_BASE_URL", "https://example.test/v1")
-    monkeypatch.setenv("QWEN_MODEL", "qwen-max")
+    monkeypatch.setenv("QWEN_MODEL", "qwen3.5-plus")
     captured: dict[str, object] = {}
     response_body = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
 
@@ -129,7 +129,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
         "api_key": "test-key",
         "base_url": "https://example.test/v1",
     }
-    assert captured["model"] == "qwen-max"
+    assert captured["model"] == "qwen3.5-plus"
     assert captured["response_format"] == {"type": "json_object"}
     assert "JSON" in captured["messages"][1]["content"]
     assert '"results"' in captured["messages"][1]["content"]

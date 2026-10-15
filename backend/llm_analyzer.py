@@ -28,7 +28,7 @@ def _client_settings() -> tuple[str, str, str | None, str]:
     elif provider in {"qwen", "dashscope"}:
         provider = "qwen"
         api_key = os.getenv("DASHSCOPE_API_KEY")
-        model = os.getenv("QWEN_MODEL", "qwen-max")
+        model = os.getenv("QWEN_MODEL", "qwen3.5-plus")
         base_url = os.getenv(
             "DASHSCOPE_BASE_URL",
             "https://dashscope.aliyuncs.com/compatible-mode/v1",

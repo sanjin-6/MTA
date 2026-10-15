@@ -151,6 +151,10 @@ export default function App() {
 
   const startTranscription = async () => {
     if (!audioFile || !rcmFile || !objectives.length) return;
+    const authorized = window.confirm(
+      "转录会将标准化后的完整访谈录音上传至讯飞 LFASR 公有云进行转写和说话人分离。请确认你已获准将此录音发送至云端处理。",
+    );
+    if (!authorized) return;
     setError(null);
     setSegments([]);
     setJob({
@@ -204,7 +208,7 @@ export default function App() {
       return;
     }
     const authorized = window.confirm(
-      "RCM 分析会将校对后的逐字稿文本发送给已配置的 LLM 服务，不会发送原始录音或工作簿。注意：转录阶段的语音片段已发送给配置的 Qwen3-ASR-Flash。请确认你已获准将这些内容用于云端处理。",
+      "RCM 分析会将校对后的逐字稿文本发送给已配置的 LLM 服务，不会发送原始录音或工作簿。注意：转录阶段的完整音频已发送至讯飞 LFASR 公有云。请确认你已获准将这些内容用于云端处理。",
     );
     if (!authorized) return;
     setAnalyzing(true);
@@ -405,7 +409,7 @@ export default function App() {
           />
         )}
         <footer className="mt-10 flex flex-col items-center justify-between gap-2 border-t border-slate-200 pt-5 text-xs text-slate-500 sm:flex-row">
-          <span className="flex items-center gap-1.5"><ShieldCheck size={14} />AI 结果需复核 · 语音片段发送至 Qwen 云端识别</span>
+          <span className="flex items-center gap-1.5"><ShieldCheck size={14} />AI 结果需复核 · 完整录音发送至讯飞 LFASR 云端转写</span>
           <span>MTA · AuditVoice Pro</span>
         </footer>
       </main>
