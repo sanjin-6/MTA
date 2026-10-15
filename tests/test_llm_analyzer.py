@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import APIStatusError
 
 from backend import llm_analyzer
 from backend.llm_analyzer import (
@@ -218,6 +220,60 @@ def test_qwen_rejects_invalid_json_analysis(
 
     with pytest.raises(LLMAnalysisError, match="does not match the required analysis schema"):
         analyze_rcm(objectives, "访谈逐字稿")
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected_message"),
+    [
+        (401, "rejected the API key"),
+        (403, "denied access"),
+        (404, "endpoint or model"),
+        (429, "quota"),
+        (503, "temporarily unavailable"),
+    ],
+)
+def test_qwen_http_errors_return_safe_actionable_messages(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    expected_message: str,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    response = httpx.Response(
+        status_code,
+        request=httpx.Request("POST", "https://dashscope.example/v1/chat/completions"),
+        json={"error": {"message": "sensitive upstream response"}},
+    )
+
+    def fail_request(**kwargs: object) -> object:
+        raise APIStatusError(
+            "upstream error",
+            response=response,
+            body={"error": {"message": "sensitive upstream response"}},
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=fail_request)
+            )
+        ),
+    )
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+
+    with pytest.raises(LLMAnalysisError, match=expected_message) as exc_info:
+        analyze_rcm(objectives, "访谈逐字稿")
+
+    assert "sensitive upstream response" not in str(exc_info.value)
 
 
 def test_rejects_unknown_provider(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,7 +3,7 @@ import logging
 import os
 from collections import Counter
 
-from openai import OpenAI, OpenAIError
+from openai import APIStatusError, OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from backend.schemas import RCMObjective, RCMRootAnalysis
@@ -19,8 +19,37 @@ class LLMAnalysisError(RuntimeError):
     pass
 
 
+def _request_error_message(provider: str, status_code: int) -> str:
+    if status_code == 401:
+        return (
+            f"{provider} rejected the API key. Verify the key is active and belongs "
+            "to the configured service region."
+        )
+    if status_code == 403:
+        return (
+            f"{provider} denied access. Check model permissions, account status, "
+            "and service region."
+        )
+    if status_code == 404:
+        return (
+            f"{provider} could not find the configured endpoint or model. "
+            "Check the configured base URL and model name."
+        )
+    if status_code == 429:
+        return (
+            f"{provider} rate limit or available quota was exceeded. "
+            "Check the account quota and retry later."
+        )
+    if status_code >= 500:
+        return f"{provider} is temporarily unavailable. Retry later."
+    return (
+        f"{provider} rejected the analysis request (HTTP {status_code}). "
+        "Check model and request configuration."
+    )
+
+
 def _client_settings() -> tuple[str, str, str | None, str]:
-    provider = os.getenv("AUDIT_LLM_PROVIDER", "openai").strip().casefold()
+    provider = os.getenv("AUDIT_LLM_PROVIDER", "qwen").strip().casefold()
     if provider == "openai":
         api_key = os.getenv("OPENAI_API_KEY")
         model = os.getenv("OPENAI_MODEL", "gpt-4o")
@@ -133,10 +162,21 @@ def analyze_rcm(
                 response_format=RCMRootAnalysis,
             )
             analysis = response.choices[0].message.parsed
+    except APIStatusError as exc:
+        logger.error(
+            "%s analysis request failed with HTTP %s (%s).",
+            provider,
+            exc.status_code,
+            type(exc).__name__,
+        )
+        raise LLMAnalysisError(
+            _request_error_message(provider, exc.status_code)
+        ) from exc
     except OpenAIError as exc:
         logger.error("%s analysis request failed (%s).", provider, type(exc).__name__)
         raise LLMAnalysisError(
-            f"The {provider} analysis request failed. Check service availability and API configuration."
+            f"The {provider} analysis request could not connect. Check network access "
+            "and service availability."
         ) from exc
     except (json.JSONDecodeError, ValidationError) as exc:
         logger.error("%s returned invalid structured analysis (%s).", provider, type(exc).__name__)
