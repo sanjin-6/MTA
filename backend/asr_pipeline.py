@@ -1,17 +1,26 @@
+from dataclasses import dataclass
 from functools import lru_cache
+import math
 import os
 from pathlib import Path
-import re
 from typing import Any, Callable
 
-from backend.audio_utils import convert_audio_to_pcm_wav
+from backend.audio_utils import convert_audio_to_pcm_wav, extract_audio_segment_to_file
+from backend.qwen_asr import transcribe_qwen_audio
 from backend.schemas import TranscriptSegment
 
 ProgressCallback = Callable[[int, str], None]
+DEFAULT_SPEAKER_SIMILARITY_THRESHOLD = 0.7
+
+
+@dataclass(frozen=True)
+class _SpeechRegion:
+    start: float
+    end: float
 
 
 @lru_cache(maxsize=1)
-def _load_model() -> Any:
+def _load_vad_model() -> Any:
     try:
         from funasr import AutoModel
     except ImportError as exc:
@@ -21,55 +30,139 @@ def _load_model() -> Any:
         ) from exc
 
     return AutoModel(
-        model=os.getenv("AUDIT_ASR_MODEL", r"D:\models\SenseVoice"),
-        vad_model=os.getenv("AUDIT_VAD_MODEL", r"D:\models\fsmn-vad"),
-        spk_model=os.getenv("AUDIT_SPEAKER_MODEL", r"D:\models\campplus"),
+        model=os.getenv("AUDIT_VAD_MODEL", r"D:\models\fsmn-vad"),
         device="cpu",
         disable_update=True,
     )
 
 
-def _seconds(value: Any) -> float:
-    return float(value) / 1000
+@lru_cache(maxsize=1)
+def _load_speaker_model() -> Any:
+    try:
+        from funasr import AutoModel
+    except ImportError as exc:
+        raise RuntimeError(
+            "FunASR is not installed. Install the optional dependencies with "
+            "'pip install -r requirements-asr.txt' to enable speaker recognition."
+        ) from exc
+
+    return AutoModel(
+        model=os.getenv("AUDIT_SPEAKER_MODEL", r"D:\models\campplus"),
+        device="cpu",
+        disable_update=True,
+        vad_model=None,
+        punc_model=None,
+        spk_model=None,
+    )
 
 
-def _clean_transcript_text(value: Any) -> str:
-    text = re.sub(r"<\|[^|]*\|>", "", str(value or ""))
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _segments_from_result(result: Any) -> list[TranscriptSegment]:
+def _speech_regions_from_vad_result(result: Any) -> list[_SpeechRegion]:
     entries = result if isinstance(result, list) else [result]
-    segments: list[TranscriptSegment] = []
+    regions: list[_SpeechRegion] = []
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        sentence_info = entry.get("sentence_info")
-        if not isinstance(sentence_info, list):
+        values = entry.get("value")
+        if values is None:
             continue
-        for sentence in sentence_info:
-            if not isinstance(sentence, dict):
-                continue
-            text = _clean_transcript_text(sentence.get("text"))
-            start = sentence.get("start")
-            end = sentence.get("end")
-            speaker = sentence.get("spk", sentence.get("speaker"))
-            if not text or start is None or end is None or speaker is None:
-                continue
-            segments.append(
-                TranscriptSegment(
-                    start=_seconds(start),
-                    end=_seconds(end),
-                    speaker_id=f"Speaker {speaker}",
-                    text=text,
-                )
-            )
-    if not segments:
+        if not isinstance(values, list):
+            raise RuntimeError("FSMN-VAD returned an invalid speech-region list.")
+        for value in values:
+            if not isinstance(value, (list, tuple)) or len(value) < 2:
+                raise RuntimeError("FSMN-VAD returned an invalid speech interval.")
+            try:
+                start, end = float(value[0]) / 1000, float(value[1]) / 1000
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError("FSMN-VAD returned an invalid speech interval.") from exc
+            if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                raise RuntimeError("FSMN-VAD returned an invalid speech interval.")
+            regions.append(_SpeechRegion(start=start, end=end))
+    if not regions:
         raise RuntimeError(
-            "The ASR model returned no timestamped speaker segments. "
-            "Check the audio and the installed FunASR model versions."
+            "FSMN-VAD returned no timestamped speech regions. Check the audio and VAD model."
         )
-    return segments
+    return regions
+
+
+def _embedding_from_result(result: Any) -> list[float]:
+    entries = result if isinstance(result, list) else [result]
+    vectors: list[list[float]] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "spk_embedding" not in entry:
+            continue
+        vector = entry["spk_embedding"]
+        if hasattr(vector, "detach"):
+            vector = vector.detach().cpu()
+        if hasattr(vector, "reshape"):
+            vector = vector.reshape(-1)
+        if hasattr(vector, "tolist"):
+            vector = vector.tolist()
+        while isinstance(vector, list) and vector and isinstance(vector[0], list):
+            vector = [component for row in vector for component in row]
+        if not isinstance(vector, list):
+            continue
+        try:
+            parsed = [float(component) for component in vector]
+        except (TypeError, ValueError):
+            continue
+        if parsed and all(math.isfinite(component) for component in parsed):
+            vectors.append(parsed)
+    if len(vectors) != 1:
+        raise RuntimeError(
+            "CAM++ did not return exactly one speaker embedding for a VAD speech region."
+        )
+    vector = vectors[0]
+    if math.sqrt(sum(component * component for component in vector)) == 0:
+        raise RuntimeError("CAM++ returned an empty speaker embedding.")
+    return vector
+
+
+def _speaker_labels(
+    embeddings: list[list[float]], similarity_threshold: float
+) -> list[int]:
+    if not embeddings:
+        return []
+    dimensions = {len(embedding) for embedding in embeddings}
+    if len(dimensions) != 1:
+        raise RuntimeError("CAM++ returned speaker embeddings with inconsistent dimensions.")
+    try:
+        from scipy.cluster.hierarchy import fcluster, linkage
+        from scipy.spatial.distance import pdist
+    except ImportError as exc:
+        raise RuntimeError(
+            "SciPy is required for CAM++ speaker clustering. Reinstall requirements-asr.txt."
+        ) from exc
+
+    if len(embeddings) == 1:
+        return [0]
+    distances = pdist(embeddings, metric="cosine")
+    if not all(math.isfinite(float(distance)) for distance in distances):
+        raise RuntimeError("CAM++ produced invalid distances between speaker embeddings.")
+    clusters = fcluster(
+        linkage(distances, method="average"),
+        t=1 - similarity_threshold,
+        criterion="distance",
+    )
+    labels: dict[int, int] = {}
+    return [labels.setdefault(int(cluster), len(labels)) for cluster in clusters]
+
+
+def _speaker_similarity_threshold() -> float:
+    raw_value = os.getenv(
+        "AUDIT_SPEAKER_SIMILARITY_THRESHOLD",
+        str(DEFAULT_SPEAKER_SIMILARITY_THRESHOLD),
+    )
+    try:
+        threshold = float(raw_value)
+    except ValueError as exc:
+        raise RuntimeError(
+            "AUDIT_SPEAKER_SIMILARITY_THRESHOLD must be a number between 0 and 1."
+        ) from exc
+    if not math.isfinite(threshold) or not 0 < threshold < 1:
+        raise RuntimeError(
+            "AUDIT_SPEAKER_SIMILARITY_THRESHOLD must be a number between 0 and 1."
+        )
+    return threshold
 
 
 def transcribe_audio(
@@ -82,12 +175,56 @@ def transcribe_audio(
     try:
         if progress_callback:
             progress_callback(35, "音频已转换为 16 kHz 单声道 PCM，正在准备本地 CPU 模型")
-        model = _load_model()
+        vad_model = _load_vad_model()
+        speaker_model = _load_speaker_model()
         if progress_callback:
-            progress_callback(55, "正在进行语音识别与说话人分离")
-        result = model.generate(input=str(preprocessed_path), return_spk_res=True)
-        if progress_callback:
-            progress_callback(90, "正在整理带时间戳的转录结果")
-        return _segments_from_result(result)
+            progress_callback(45, "正在使用 FSMN-VAD 提取语音时间片")
+        regions = _speech_regions_from_vad_result(
+            vad_model.generate(input=str(preprocessed_path))
+        )
+
+        embeddings: list[list[float]] = []
+        clip_paths: list[Path] = []
+        try:
+            for region in regions:
+                clip_path = extract_audio_segment_to_file(
+                    preprocessed_path, region.start, region.end
+                )
+                clip_paths.append(clip_path)
+                embedding_result = speaker_model.generate(
+                    input=str(clip_path),
+                    fs=16000,
+                    batch_size=1,
+                )
+                embeddings.append(_embedding_from_result(embedding_result))
+            labels = _speaker_labels(embeddings, _speaker_similarity_threshold())
+            if progress_callback:
+                progress_callback(
+                    60,
+                    f"本地已提取 {len(regions)} 个语音片段及说话人，开始逐段云端识别",
+                )
+
+            segments: list[TranscriptSegment] = []
+            for index, (region, clip_path, label) in enumerate(
+                zip(regions, clip_paths, labels, strict=True)
+            ):
+                text = transcribe_qwen_audio(clip_path.read_bytes())
+                segments.append(
+                    TranscriptSegment(
+                        start=region.start,
+                        end=region.end,
+                        speaker_id=f"Speaker {label}",
+                        text=text,
+                    )
+                )
+                if progress_callback:
+                    progress_callback(
+                        60 + int(35 * (index + 1) / len(regions)),
+                        f"云端识别完成 {index + 1}/{len(regions)} 个片段",
+                    )
+            return segments
+        finally:
+            for clip_path in clip_paths:
+                clip_path.unlink(missing_ok=True)
     finally:
         preprocessed_path.unlink(missing_ok=True)

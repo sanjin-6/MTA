@@ -46,18 +46,21 @@ def convert_audio_to_pcm_wav(audio_path: str | Path) -> Path:
             raise ValueError("FFmpeg produced an empty or invalid WAV file.")
         return output_path
     except subprocess.TimeoutExpired as exc:
+        output_path.unlink(missing_ok=True)
         raise RuntimeError("FFmpeg timed out while preprocessing the uploaded audio.") from exc
     except Exception:
         output_path.unlink(missing_ok=True)
         raise
 
 
-def extract_audio_segment(audio_path: str | Path, start: float, end: float) -> bytes:
+def extract_audio_segment_to_file(audio_path: str | Path, start: float, end: float) -> Path:
     ffmpeg_path = shutil.which("ffmpeg")
     if ffmpeg_path is None:
         raise RuntimeError("FFmpeg was not found on PATH. Restart the API after installing FFmpeg.")
 
-    output_file = tempfile.NamedTemporaryFile(prefix="audit-audio-clip-", suffix=".wav", delete=False)
+    output_file = tempfile.NamedTemporaryFile(
+        prefix="audit-audio-clip-", suffix=".wav", delete=False
+    )
     output_path = Path(output_file.name)
     output_file.close()
     try:
@@ -90,11 +93,20 @@ def extract_audio_segment(audio_path: str | Path, start: float, end: float) -> b
         )
         if result.returncode != 0:
             raise ValueError("FFmpeg could not decode the uploaded audio file.")
-        audio_segment = output_path.read_bytes()
-        if not audio_segment:
+        if not output_path.is_file() or output_path.stat().st_size <= 44:
             raise ValueError("FFmpeg produced an empty audio segment.")
-        return audio_segment
+        return output_path
     except subprocess.TimeoutExpired as exc:
+        output_path.unlink(missing_ok=True)
         raise RuntimeError("FFmpeg timed out while extracting the audio segment.") from exc
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise
+
+
+def extract_audio_segment(audio_path: str | Path, start: float, end: float) -> bytes:
+    output_path = extract_audio_segment_to_file(audio_path, start, end)
+    try:
+        return output_path.read_bytes()
     finally:
         output_path.unlink(missing_ok=True)

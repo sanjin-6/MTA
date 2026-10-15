@@ -209,7 +209,7 @@ export default function StepThreeRcm({
         <section className="rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-12 text-center shadow-sm">
           <span className="mx-auto grid h-12 w-12 place-items-center rounded-full bg-slate-100 text-slate-500"><ShieldAlert size={22} /></span>
           <h2 className="mt-3 font-semibold text-slate-800">尚未生成 RCM 诊断结果</h2>
-          <p className="mx-auto mt-1 max-w-lg text-sm leading-6 text-slate-500">确认 RCM 目标与访谈逐字稿后，开始分析。校对后的访谈文本将发送至已配置的 LLM 服务；不会发送原始录音或 RCM 工作簿。</p>
+          <p className="mx-auto mt-1 max-w-lg text-sm leading-6 text-slate-500">确认 RCM 目标与访谈逐字稿后，开始分析。校对后的访谈文本将发送至已配置的 LLM 服务；原始录音和 RCM 工作簿不会发送给该分析服务。语音片段已在转录阶段发送至配置的 Qwen3-ASR-Flash。</p>
         </section>
       )}
 

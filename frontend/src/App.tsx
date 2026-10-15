@@ -204,7 +204,7 @@ export default function App() {
       return;
     }
     const authorized = window.confirm(
-      "RCM 分析会将校对后的逐字稿文本发送给已配置的 LLM 服务，不会发送原始录音或工作簿。请确认你已获准处理这段访谈内容。",
+      "RCM 分析会将校对后的逐字稿文本发送给已配置的 LLM 服务，不会发送原始录音或工作簿。注意：转录阶段的语音片段已发送给配置的 Qwen3-ASR-Flash。请确认你已获准将这些内容用于云端处理。",
     );
     if (!authorized) return;
     setAnalyzing(true);
@@ -405,7 +405,7 @@ export default function App() {
           />
         )}
         <footer className="mt-10 flex flex-col items-center justify-between gap-2 border-t border-slate-200 pt-5 text-xs text-slate-500 sm:flex-row">
-          <span className="flex items-center gap-1.5"><ShieldCheck size={14} />AI 分析结果需由审计人员复核 · 原始音频本地处理</span>
+          <span className="flex items-center gap-1.5"><ShieldCheck size={14} />AI 结果需复核 · 语音片段发送至 Qwen 云端识别</span>
           <span>MTA · AuditVoice Pro</span>
         </footer>
       </main>

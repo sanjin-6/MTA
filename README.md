@@ -3,12 +3,12 @@
 MTA 使用 **React 19 + TypeScript + Tailwind CSS** 单页工作台和 **FastAPI** 本地后端，支持：
 
 1. 上传 MP3/WAV/M4A 访谈录音与 `.xlsx` RCM 工作簿。
-2. 后端以异步任务运行 FunASR，并通过 SSE 推送 FFmpeg 预处理、模型推理和转录阶段。
+2. 后端以异步任务运行本地 FSMN-VAD/CAM++ 语音切分与说话人编号，并通过 SSE 推送预处理、分段和云端识别进度。
 3. 使用波形时间轴定位音频片段，逐句校对转录文本，并全局映射说话人身份。
 4. 可选择调用已配置的 LLM 进行术语与识别错误校对；校对时会在浏览器再次提示，只有文本可能被修改，时间戳和说话人由后端校验并保持不变。
 5. 按 RCM 控制目标生成走访记录和缺陷分析，允许审计人员编辑并逐项确认后，回填导出原始 Excel 工作簿。
 
-录音由本机的 FunASR CPU 模型识别，不发送给 LLM。使用 AI 术语校对或 RCM 分析时，逐字稿文本会发送至所配置的 OpenAI 或阿里云百炼兼容服务；RCM 工作簿和原始录音不会发送到该服务。所有 AI 结果都需要审计人员核验。
+FFmpeg 标准化、FSMN-VAD 时间切片和 CAM++ 说话人聚类在本机 CPU 执行，不使用本地 SenseVoice ASR。每个本地语音片段会单独发送到阿里云百炼 Qwen3-ASR-Flash 识别，识别文本按原片段顺序绑定回本地时间戳和说话人编号；原始完整录音和 RCM 工作簿不会发送给该 ASR 服务。使用 AI 术语校对或 RCM 分析时，逐字稿文本会发送至所配置的 OpenAI 或阿里云百炼兼容服务。上传前请确认已获准将录音片段发送到所配置的云服务，并核实服务地域、隐私和数据保留要求。所有 AI 结果都需要审计人员核验。
 
 修改录音、RCM 工作簿、逐字稿或说话人映射后，旧的 RCM 分析会失效。Excel 导出只有在每个控制目标都由审计人员确认后才可执行。
 
@@ -22,33 +22,33 @@ py -3 -m venv .venv
 python -m pip install -r requirements-dev.txt
 ```
 
-语音模型从本机加载并强制使用 CPU 推理（不使用 AMD GPU）：
+语音活动检测和说话人模型从本机加载并强制使用 CPU 推理（不使用 AMD GPU）：
 
 | 模型 | 默认目录 |
 | --- | --- |
-| SenseVoice | `D:\models\SenseVoice` |
 | FSMN-VAD | `D:\models\fsmn-vad` |
 | CAM++（说话人） | `D:\models\campplus` |
 
-如模型目录不同，可在启动 API 前覆盖 `AUDIT_ASR_MODEL`、`AUDIT_VAD_MODEL`、`AUDIT_SPEAKER_MODEL` 环境变量。安装可选 ASR 依赖：
+如本地模型目录不同，可在启动 API 前覆盖 `AUDIT_VAD_MODEL`、`AUDIT_SPEAKER_MODEL` 环境变量。云端片段识别默认使用 `qwen3-asr-flash`，需要配置百炼 API Key；可用 `QWEN_ASR_MODEL` 覆盖模型名，`DASHSCOPE_BASE_URL` 覆盖兼容 API 地址。安装本地 VAD/说话人依赖：
 
 ```powershell
 python -m pip install -r requirements-asr.txt
 ```
 
-ASR 前的音频预处理以及音频片段播放需要 FFmpeg。安装或修改 FFmpeg 环境变量后，请重启 FastAPI。
+CAM++ 对每个 VAD 语音片段提取声纹向量，再按平均连接层次聚类生成本次录音内的匿名说话人编号。相似度阈值默认是 `0.7`，可通过 `AUDIT_SPEAKER_SIMILARITY_THRESHOLD` 调整；请用目标录音类型评估并校准，编号不是已验证的真实身份。FFmpeg 负责音频标准化、切片和音频片段播放。安装或修改 FFmpeg 环境变量后，请重启 FastAPI。
 
 ## 配置 LLM
 
-默认提供商由 `AUDIT_LLM_PROVIDER` 控制。使用百炼通义千问 Max 时，在启动 FastAPI 的 PowerShell 窗口中设置：
+默认提供商由 `AUDIT_LLM_PROVIDER` 控制。使用百炼通义千问 Max 时，在启动 FastAPI 的 PowerShell 窗口中设置（`DASHSCOPE_API_KEY` 同时用于 Qwen3-ASR-Flash 和 Qwen 文本服务）：
 
 ```powershell
 $env:AUDIT_LLM_PROVIDER = "qwen"
 $env:DASHSCOPE_API_KEY = "your-dashscope-api-key"
 $env:QWEN_MODEL = "qwen-max"
+$env:QWEN_ASR_MODEL = "qwen3-asr-flash"
 ```
 
-百炼兼容 API 地址默认使用中国内地 `https://dashscope.aliyuncs.com/compatible-mode/v1`。如使用其他地域或业务空间专属地址，可设置 `DASHSCOPE_BASE_URL`；API Key 必须与所选地域匹配。切换到 OpenAI 时，设置 `AUDIT_LLM_PROVIDER` 为 `openai` 并配置 `OPENAI_API_KEY`；可选使用 `OPENAI_MODEL` 和 `OPENAI_BASE_URL`。API Key 只从环境变量读取，不要写入或提交到仓库文件。修改配置后重启 FastAPI。
+百炼兼容 API 地址默认使用中国内地 `https://dashscope.aliyuncs.com/compatible-mode/v1`。如使用其他地域或业务空间专属地址，可设置 `DASHSCOPE_BASE_URL`；API Key 必须与所选地域匹配。即使文本分析切换到 OpenAI，音频识别仍需 `DASHSCOPE_API_KEY`。切换文本分析到 OpenAI 时，设置 `AUDIT_LLM_PROVIDER` 为 `openai` 并配置 `OPENAI_API_KEY`；可选使用 `OPENAI_MODEL` 和 `OPENAI_BASE_URL`。API Key 只从环境变量读取，不要写入或提交到仓库文件。修改配置后重启 FastAPI。
 
 ## 本地开发启动
 

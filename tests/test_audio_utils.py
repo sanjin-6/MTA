@@ -68,3 +68,29 @@ def test_reports_missing_ffmpeg(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 
     with pytest.raises(RuntimeError, match="FFmpeg was not found"):
         audio_utils.convert_audio_to_pcm_wav(tmp_path / "interview.mp3")
+
+
+def test_extracts_wav_clip_to_temporary_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run(command: list[str], **kwargs: object) -> SimpleNamespace:
+        captured["command"] = command
+        Path(command[-1]).write_bytes(b"RIFF" + b"\x00" * 41)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(audio_utils.shutil, "which", lambda name: "ffmpeg.exe")
+    monkeypatch.setattr(audio_utils.subprocess, "run", fake_run)
+    output_path = audio_utils.extract_audio_segment_to_file(
+        tmp_path / "interview.wav", 1.25, 2.5
+    )
+
+    try:
+        command = captured["command"]
+        assert isinstance(command, list)
+        assert command[command.index("-ss") + 1] == "1.250"
+        assert command[command.index("-t") + 1] == "1.250"
+        assert output_path.is_file()
+    finally:
+        output_path.unlink(missing_ok=True)

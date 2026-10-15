@@ -91,8 +91,8 @@ function UploadCard({
 
 const progressStages = [
   { threshold: 10, title: "音频预处理", detail: "FFmpeg · 16 kHz 单声道" },
-  { threshold: 35, title: "准备本地模型", detail: "CPU · FSMN-VAD" },
-  { threshold: 55, title: "转录与说话人分离", detail: "SenseVoice · CAM++" },
+  { threshold: 35, title: "本地语音切分", detail: "CPU · FSMN-VAD + CAM++" },
+  { threshold: 60, title: "云端逐段识别", detail: "Qwen3-ASR-Flash" },
   { threshold: 90, title: "整理带时间戳逐字稿", detail: "准备校对" },
 ];
 
@@ -138,7 +138,7 @@ export default function StepOneUpload({
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 01 · PROJECT MATERIALS</p>
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">文件与 RCM 绑定</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">上传访谈录音和控制矩阵工作簿，读取控制目标后启动本地 CPU 语音转录。</p>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">上传访谈录音和控制矩阵工作簿；本机提取时间片与说话人，再由 Qwen3-ASR-Flash 逐片识别文本。</p>
         </div>
         <button type="button" onClick={onLoadDemo} className="self-start rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 sm:self-auto">
           载入 Demo 示例
@@ -194,6 +194,11 @@ export default function StepOneUpload({
             </div>
             <audio className="h-9 w-full sm:max-w-xs" controls src={audioUrl} aria-label="预览访谈录音" />
           </div>
+        )}
+        {!demoMode && (
+          <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900">
+            音频预处理、FSMN-VAD 切分和 CAM++ 说话人编号在本机运行；每个语音片段会发送至配置的阿里云百炼 Qwen3-ASR-Flash。请仅上传已获准发送至云端处理的录音。
+          </p>
         )}
       </section>
 
@@ -268,7 +273,7 @@ export default function StepOneUpload({
       <div className="flex flex-col items-center justify-between gap-4 rounded-2xl bg-slate-800 px-5 py-5 text-white shadow-sm sm:flex-row sm:px-7">
         <div>
           <p className="font-semibold">材料已就绪，开始智能分析</p>
-          <p className="mt-1 text-xs text-slate-300">{demoMode ? "使用已加载的静态演示数据继续向导" : "本地 CPU 转录 · 完成后自动进入逐字稿校对"}</p>
+          <p className="mt-1 text-xs text-slate-300">{demoMode ? "使用已加载的静态演示数据继续向导" : "本地切片与说话人编号 · Qwen 云端逐段识别 · 完成后自动进入校对"}</p>
         </div>
         <button
           type="button"
