@@ -10,6 +10,10 @@ export function formatTimestamp(seconds: number): string {
     .join(":");
 }
 
+export function clampPlaybackTime(seconds: number, start: number, end: number): number {
+  return Math.min(end, Math.max(start, seconds));
+}
+
 export function buildTranscript(
   segments: TranscriptSegment[],
   speakerNames: Record<string, string>,

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildTranscript,
+  clampPlaybackTime,
   evidenceContext,
   formatTimestamp,
 } from "./workflow";
@@ -15,6 +16,12 @@ const segments: TranscriptSegment[] = [
 describe("transcript workflow", () => {
   it("formats precise hour, minute, and second timestamps", () => {
     expect(formatTimestamp(3661.9)).toBe("01:01:01");
+  });
+
+  it("keeps evidence playback within the dialogue context interval", () => {
+    expect(clampPlaybackTime(35, 41, 88)).toBe(41);
+    expect(clampPlaybackTime(63, 41, 88)).toBe(63);
+    expect(clampPlaybackTime(95, 41, 88)).toBe(88);
   });
 
   it("builds evidence lines with mapped speaker names and ignores blank segments", () => {

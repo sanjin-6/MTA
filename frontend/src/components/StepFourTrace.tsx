@@ -2,10 +2,11 @@ import {
   ArrowLeft,
   ArrowRight,
   Headphones,
+  Pause,
   Play,
   Trash2,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   AudioSourceUrl,
@@ -15,7 +16,7 @@ import type {
   RCMRowAnalysis,
   TranscriptSegment,
 } from "../types";
-import { evidenceContext, formatTimestamp } from "../workflow";
+import { clampPlaybackTime, evidenceContext, formatTimestamp } from "../workflow";
 
 function EvidenceContextCard({
   evidence,
@@ -30,10 +31,26 @@ function EvidenceContextCard({
 }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const shouldPlay = useRef(false);
-  const [playError, setPlayError] = useState("");
   const source = audioSources.find((item) => item.source_id === evidence.source_id);
   const context = evidenceContext(segments, evidence.source_id, evidence.start, evidence.end);
+  const [playError, setPlayError] = useState("");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackTime, setPlaybackTime] = useState(context?.start ?? evidence.start);
   const sourceLabel = source?.file.name || evidence.source_name || evidence.source_id;
+
+  const startPlayback = async () => {
+    if (!audioRef.current || !context) return;
+    const audio = audioRef.current;
+    audio.currentTime = clampPlaybackTime(audio.currentTime, context.start, context.end);
+    if (audio.currentTime >= context.end) audio.currentTime = context.start;
+    try {
+      await audio.play();
+      setIsPlaying(true);
+    } catch {
+      setIsPlaying(false);
+      setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。");
+    }
+  };
 
   const playContext = () => {
     if (!audioRef.current || !source || !context) return;
@@ -43,10 +60,10 @@ function EvidenceContextCard({
       audioRef.current.load();
       return;
     }
-    audioRef.current.currentTime = context.start;
-    void audioRef.current.play().catch(() => {
-      setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。");
-    });
+    if (audioRef.current.currentTime < context.start || audioRef.current.currentTime >= context.end) {
+      audioRef.current.currentTime = context.start;
+    }
+    void startPlayback();
   };
 
   return (
@@ -62,10 +79,18 @@ function EvidenceContextCard({
         {source && context ? (
           <button
             type="button"
-            onClick={playContext}
+            onClick={() => {
+              if (isPlaying) {
+                audioRef.current?.pause();
+                setIsPlaying(false);
+              } else {
+                playContext();
+              }
+            }}
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
           >
-            <Play size={13} fill="currentColor" />播放上下文
+            {isPlaying ? <Pause size={13} fill="currentColor" /> : <Play size={13} fill="currentColor" />}
+            {isPlaying ? "暂停上下文" : "播放上下文"}
           </button>
         ) : (
           <span className="text-[11px] text-slate-500">无可播放录音或对话上下文</span>
@@ -87,23 +112,47 @@ function EvidenceContextCard({
       {source && context && (
         <audio
           ref={audioRef}
-          controls
-          preload="none"
+          preload="metadata"
           src={source.url}
           onLoadedMetadata={(event) => {
             if (!shouldPlay.current) return;
             shouldPlay.current = false;
             event.currentTarget.currentTime = context.start;
-            void event.currentTarget.play().catch(() => {
-              setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。");
-            });
+            void startPlayback();
+          }}
+          onSeeking={(event) => {
+            const boundedTime = clampPlaybackTime(event.currentTarget.currentTime, context.start, context.end);
+            if (event.currentTarget.currentTime !== boundedTime) event.currentTarget.currentTime = boundedTime;
           }}
           onTimeUpdate={(event) => {
-            if (event.currentTarget.currentTime >= context.end) event.currentTarget.pause();
+            const currentTime = event.currentTarget.currentTime;
+            setPlaybackTime(clampPlaybackTime(currentTime, context.start, context.end));
+            if (currentTime >= context.end) {
+              event.currentTarget.pause();
+              event.currentTarget.currentTime = context.end;
+              setPlaybackTime(context.end);
+              setIsPlaying(false);
+            }
           }}
-          className="mt-3 h-8 w-full"
+          onPause={() => setIsPlaying(false)}
+          onPlay={() => setIsPlaying(true)}
+          className="hidden"
           aria-label={`播放 ${sourceLabel} 的相关对话`}
         />
+      )}
+      {source && context && (
+        <div className="mt-3 flex items-center gap-2 text-[11px] text-slate-500" aria-live="off">
+          <span>{formatTimestamp(playbackTime)}</span>
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+            <div
+              className="h-full rounded-full bg-blue-500"
+              style={{
+                width: `${Math.max(0, Math.min(100, ((playbackTime - context.start) / (context.end - context.start || 1)) * 100))}%`,
+              }}
+            />
+          </div>
+          <span>{formatTimestamp(context.end)}</span>
+        </div>
       )}
       {playError && <p role="alert" className="mt-2 text-xs text-rose-700">{playError}</p>}
     </article>
@@ -128,16 +177,36 @@ function TraceableConclusion({
   onChange: (value: string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const hideTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canTrace = evidence.length > 0;
+
+  useEffect(() => () => {
+    if (hideTimeout.current) clearTimeout(hideTimeout.current);
+  }, []);
+
+  const keepOpen = () => {
+    if (hideTimeout.current) clearTimeout(hideTimeout.current);
+    hideTimeout.current = null;
+  };
+  const scheduleClose = () => {
+    if (hideTimeout.current) clearTimeout(hideTimeout.current);
+    hideTimeout.current = setTimeout(() => setHovered(false), 250);
+  };
 
   return (
     <div
       className="relative min-w-0"
-      onMouseEnter={() => canTrace && setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      onFocus={() => canTrace && setHovered(true)}
+      onMouseEnter={() => {
+        keepOpen();
+        if (canTrace) setHovered(true);
+      }}
+      onMouseLeave={scheduleClose}
+      onFocus={() => {
+        keepOpen();
+        if (canTrace) setHovered(true);
+      }}
       onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) setHovered(false);
+        if (!event.currentTarget.contains(event.relatedTarget)) scheduleClose();
       }}
     >
       <label className="block">
@@ -154,21 +223,31 @@ function TraceableConclusion({
         />
       </label>
       {hovered && canTrace && (
-        <div className="absolute left-0 top-full z-30 mt-2 max-h-[min(70vh,36rem)] w-[min(42rem,calc(100vw-3rem))] overflow-y-auto rounded-xl border border-blue-200 bg-blue-50 p-3 shadow-2xl">
-          <div className="mb-2 flex items-center gap-2 text-xs font-bold text-slate-800">
-            <Headphones size={14} className="text-blue-700" />
-            结论依据 · {evidence.length} 条录音证据及完整对话上下文
-          </div>
-          <div className="space-y-3">
-            {evidence.map((item, index) => (
-              <EvidenceContextCard
-                key={`${item.source_id}-${item.start}-${item.end}-${index}`}
-                evidence={item}
-                audioSources={audioSources}
-                segments={segments}
-                speakerNames={speakerNames}
-              />
-            ))}
+        <div
+          className="absolute left-0 top-full z-30 w-[min(42rem,calc(100vw-3rem))] pt-2"
+          onMouseEnter={keepOpen}
+          onMouseLeave={scheduleClose}
+          onFocus={keepOpen}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) scheduleClose();
+          }}
+        >
+          <div className="max-h-[min(70vh,36rem)] overflow-y-auto rounded-xl border border-blue-200 bg-blue-50 p-3 shadow-2xl">
+            <div className="mb-2 flex items-center gap-2 text-xs font-bold text-slate-800">
+              <Headphones size={14} className="text-blue-700" />
+              结论依据 · {evidence.length} 条录音证据及完整对话上下文
+            </div>
+            <div className="space-y-3">
+              {evidence.map((item, index) => (
+                <EvidenceContextCard
+                  key={`${item.source_id}-${item.start}-${item.end}-${index}`}
+                  evidence={item}
+                  audioSources={audioSources}
+                  segments={segments}
+                  speakerNames={speakerNames}
+                />
+              ))}
+            </div>
           </div>
         </div>
       )}
