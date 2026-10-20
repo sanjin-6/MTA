@@ -19,7 +19,6 @@ interface AuditState {
   speakerNames: Record<string, string>;
   speakerMatches: SpeakerMatch[];
   analysis: RCMRootAnalysis | null;
-  confirmedObjectiveNos: string[];
   job: TranscriptionJob | null;
   error: string | null;
   setCurrentStep: (step: number) => void;
@@ -36,13 +35,12 @@ interface AuditState {
   setJob: (job: TranscriptionJob | null) => void;
   setAnalysis: (analysis: RCMRootAnalysis | null) => void;
   updateAnalysis: (objectiveNo: string, update: Partial<RCMRootAnalysis["results"][number]>) => void;
-  toggleConfirmed: (objectiveNo: string) => void;
+  removeAnalysisResult: (objectiveNo: string) => void;
   setError: (error: string | null) => void;
 }
 
 const invalidatedAnalysis = {
   analysis: null,
-  confirmedObjectiveNos: [],
 };
 
 export const useAuditStore = create<AuditState>()((set) => ({
@@ -55,7 +53,6 @@ export const useAuditStore = create<AuditState>()((set) => ({
   speakerNames: {},
   speakerMatches: [],
   analysis: null,
-  confirmedObjectiveNos: [],
   job: null,
   error: null,
   setCurrentStep: (currentStep) => set({ currentStep }),
@@ -138,7 +135,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
     })),
   setJob: (job) => set({ job }),
   setAnalysis: (analysis) =>
-    set({ analysis, confirmedObjectiveNos: [] }),
+    set({ analysis }),
   updateAnalysis: (objectiveNo, update) =>
     set((state) => ({
       analysis: state.analysis
@@ -148,15 +145,16 @@ export const useAuditStore = create<AuditState>()((set) => ({
             ),
           }
         : null,
-      confirmedObjectiveNos: state.confirmedObjectiveNos.filter(
-        (confirmed) => confirmed !== objectiveNo,
-      ),
     })),
-  toggleConfirmed: (objectiveNo) =>
+  removeAnalysisResult: (objectiveNo) =>
     set((state) => ({
-      confirmedObjectiveNos: state.confirmedObjectiveNos.includes(objectiveNo)
-        ? state.confirmedObjectiveNos.filter((item) => item !== objectiveNo)
-        : [...state.confirmedObjectiveNos, objectiveNo],
+      analysis: state.analysis
+        ? {
+            results: state.analysis.results.filter(
+              (result) => result.objective_no !== objectiveNo,
+            ),
+          }
+        : null,
     })),
   setError: (error) => set({ error }),
 }));

@@ -1,7 +1,4 @@
-import type {
-  RCMRootAnalysis,
-  TranscriptSegment,
-} from "./types";
+import type { TranscriptSegment } from "./types";
 
 export function formatTimestamp(seconds: number): string {
   const value = Math.max(0, Math.floor(seconds));
@@ -76,15 +73,4 @@ export function evidenceContext(
     end: turns[lastContextTurn].end,
     dialogue,
   };
-}
-
-export function allFindingsConfirmed(
-  analysis: RCMRootAnalysis | null,
-  confirmedObjectiveNos: string[],
-): boolean {
-  return Boolean(
-    analysis &&
-      analysis.results.length > 0 &&
-      analysis.results.every((result) => confirmedObjectiveNos.includes(result.objective_no)),
-  );
 }

@@ -180,13 +180,6 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             "Analysis contains unknown control objective identifiers: "
             + ", ".join(sorted(unknown_identifiers))
         )
-    missing_identifiers = set(row_by_identifier) - set(result_by_identifier)
-    if missing_identifiers:
-        raise ValueError(
-            "Analysis is missing control objective identifiers: "
-            + ", ".join(sorted(missing_identifiers))
-        )
-
     has_dedicated_output_columns = any(
         column is not None
         for column in (

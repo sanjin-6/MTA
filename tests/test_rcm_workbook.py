@@ -181,11 +181,30 @@ def test_rejects_workbook_without_key_procedure_header() -> None:
         read_rcm_objectives(output.getvalue())
 
 
-def test_export_rejects_partial_analysis() -> None:
-    incomplete = RCMRootAnalysis(results=[_analysis().results[0]])
+def test_export_allows_partial_analysis_and_preserves_untouched_rows() -> None:
+    workbook = load_workbook(BytesIO(_workbook_bytes()))
+    workbook["RCM"]["J3"] = "上一轮已有结论"
+    source = BytesIO()
+    workbook.save(source)
+    partial = RCMRootAnalysis(results=[_analysis().results[0]])
 
-    with pytest.raises(ValueError, match="missing control objective identifiers: 2"):
-        export_workpaper(_workbook_bytes(), incomplete)
+    exported = export_workpaper(source.getvalue(), partial)
+    worksheet = load_workbook(BytesIO(exported))["RCM"]
+
+    assert worksheet["J2"].value == "复核控制未获访谈证据支持。"
+    assert worksheet["J3"].value == "上一轮已有结论"
+
+
+def test_export_with_no_retained_findings_preserves_workbook_contents() -> None:
+    source = _workbook_bytes()
+
+    exported = export_workpaper(source, RCMRootAnalysis(results=[]))
+    workbook = load_workbook(BytesIO(exported))
+    worksheet = workbook["RCM"]
+
+    assert worksheet["J2"].value == "Existing template value"
+    assert worksheet["J3"].value is None
+    assert "__MTA_EXPORT_HISTORY__" in workbook.sheetnames
 
 
 def test_export_rejects_duplicate_analysis_identifiers() -> None:

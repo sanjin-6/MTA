@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { analyzeRCMWithProgress, correctTranscript, exportWorkpaper, previewRCM, transcribeWithProgress } from "./api";
 import { demoAnalysis, demoObjectives, demoSegments, demoSpeakerNames } from "./demoData";
+import StepFourTrace from "./components/StepFourTrace";
 import StepFourExport from "./components/StepFourExport";
 import StepHeader from "./components/StepHeader";
 import StepOneUpload from "./components/StepOneUpload";
@@ -15,7 +16,7 @@ import type {
   RCMRowAnalysis,
   TranscriptSegment,
 } from "./types";
-import { allFindingsConfirmed, buildTranscript } from "./workflow";
+import { buildTranscript } from "./workflow";
 
 const AUDIO_LIMIT = 500 * 1024 * 1024;
 const RCM_LIMIT = 50 * 1024 * 1024;
@@ -45,7 +46,6 @@ export default function App() {
     speakerNames,
     speakerMatches,
     analysis,
-    confirmedObjectiveNos,
     job,
     error,
     setCurrentStep,
@@ -62,7 +62,7 @@ export default function App() {
     setJob,
     setAnalysis,
     updateAnalysis,
-    toggleConfirmed,
+    removeAnalysisResult,
     setError,
   } = useAuditStore();
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
@@ -81,7 +81,6 @@ export default function App() {
   const [pendingSeek, setPendingSeek] = useState<{ sourceId: string; seconds: number } | null>(null);
 
   const working = job?.status === "queued" || job?.status === "running";
-  const readyToExport = allFindingsConfirmed(analysis, confirmedObjectiveNos);
   const disabled = working || correcting || analyzing || exporting;
 
   useEffect(() => {
@@ -332,9 +331,9 @@ export default function App() {
   const downloadDemoWorkpaper = () => {
     if (!analysis) return;
     const rows = analysis.results.map((result) =>
-      `<tr><td>${escapeHtml(result.objective_no)}</td><td>${escapeHtml(result.walkthrough_document)}</td><td>${escapeHtml(result.is_deficiency ? result.deficiency : "未识别到明确缺陷")}</td></tr>`,
+      `<tr><td>${escapeHtml(result.objective_no)}</td><td>${escapeHtml(objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective ?? "")}</td><td>${escapeHtml(result.current_control_activities)}</td><td>${escapeHtml(result.control_frequency)}</td><td>${escapeHtml(result.walkthrough_document)}</td><td>${escapeHtml(result.control_gap)}</td><td>${escapeHtml(result.is_deficiency ? result.deficiency : "未识别到明确缺陷")}</td><td>${escapeHtml(result.reference)}</td></tr>`,
     ).join("");
-    const content = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Demo 审计底稿（示例）</title><style>body{font:14px/1.7 Arial,sans-serif;max-width:900px;margin:40px auto;color:#1e293b}h1{text-align:center}table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:8px;text-align:left}.warning{padding:12px;background:#fffbeb;color:#92400e}</style><div class="warning">演示数据 · 非真实审计结果 · 不得用于正式审计</div><h1>2026年度现金及资金管理业务穿行测试底稿</h1><p>访谈对象：财务经理 李经理；访谈记录：${segments.length} 条；RCM 控制目标：${analysis.results.length} 项。</p><table><thead><tr><th>目标</th><th>审计底稿摘要</th><th>缺陷定性</th></tr></thead><tbody>${rows}</tbody></table><p>本示例为界面演示内容，不构成审计意见或真实审计证据。</p></html>`;
+    const content = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>RCM 归类结果表格（示例）</title><style>body{font:14px/1.7 Arial,sans-serif;margin:24px;color:#1e293b}.warning{padding:12px;background:#fffbeb;color:#92400e;margin-bottom:16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:8px;text-align:left;vertical-align:top}</style><div class="warning">演示数据 · 非真实审计结果 · 不得用于正式审计</div><table><thead><tr><th>目标编号</th><th>控制目标</th><th>实际控制活动</th><th>控制频率</th><th>走访记录</th><th>控制差距</th><th>缺陷识别</th><th>证据来源</th></tr></thead><tbody>${rows}</tbody></table></html>`;
     const url = URL.createObjectURL(new Blob([content], { type: "text/html;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
@@ -352,11 +351,11 @@ export default function App() {
       if (demoMode) {
         downloadDemoWorkpaper();
         setExportNotice("演示 HTML 底稿已下载。该文件标注为示例，不含真实审计数据。");
-      } else if (rcmFile && readyToExport) {
+      } else if (rcmFile) {
         await exportWorkpaper(rcmFile, analysis);
-        setExportNotice("Excel 审计底稿已导出。请确认文件保存在浏览器下载目录。");
+        setExportNotice("Excel 表格已导出。请确认文件保存在浏览器下载目录。");
       } else {
-        setError("请完成全部控制目标复核后再导出正式底稿。");
+        setError("请先上传并读取 RCM 工作簿后再导出。");
       }
     } catch (caught) {
       setError(errorMessage(caught));
@@ -458,7 +457,6 @@ export default function App() {
             rcmFile={rcmFile}
             objectives={objectives}
             analysis={analysis}
-            confirmedObjectiveNos={confirmedObjectiveNos}
             demoMode={demoMode}
             analyzing={analyzing}
             analysisJob={analysisJob}
@@ -468,11 +466,6 @@ export default function App() {
             onRCMFile={onRCMFile}
             onReadRCM={() => void readRCM()}
             onAnalyze={() => void analyze()}
-            onUpdate={updateFinding}
-            onToggleConfirm={(objectiveNo) => {
-              toggleConfirmed(objectiveNo);
-              setExportNotice("");
-            }}
             onPrevious={() => setCurrentStep(2)}
             onNext={() => {
               setError(null);
@@ -481,19 +474,36 @@ export default function App() {
           />
         )}
         {currentStep === 4 && (
-          <StepFourExport
+          <StepFourTrace
             audioSources={audioSourceUrls}
-            rcmFile={rcmFile}
             objectives={objectives}
             segments={segments}
             speakerNames={speakerNames}
             analysis={analysis}
+            onUpdate={updateFinding}
+            onDelete={(objectiveNo) => {
+              if (!analysis?.results.some((item) => item.objective_no === objectiveNo)) return;
+              const confirmed = window.confirm(`确定删除控制目标 ${objectiveNo} 的归类结论？导出时将不会写入这条新结论。原 Excel 中已有内容会保留。`);
+              if (!confirmed) return;
+              removeAnalysisResult(objectiveNo);
+              setExportNotice("");
+            }}
+            onPrevious={() => setCurrentStep(3)}
+            onNext={() => {
+              setError(null);
+              setCurrentStep(5);
+            }}
+          />
+        )}
+        {currentStep === 5 && (
+          <StepFourExport
+            objectives={objectives}
+            analysis={analysis}
             demoMode={demoMode}
             exporting={exporting}
-            readyToExport={readyToExport}
             exportNotice={exportNotice}
             onExport={() => void downloadWorkpaper()}
-            onPrevious={() => setCurrentStep(3)}
+            onPrevious={() => setCurrentStep(4)}
             onNewRound={() => {
               startNewRound();
               setCurrentStep(1);
@@ -503,7 +513,7 @@ export default function App() {
           />
         )}
         <footer className="mt-10 flex flex-col items-center justify-between gap-2 border-t border-slate-200 pt-5 text-xs text-slate-500 sm:flex-row">
-          <span className="flex items-center gap-1.5"><ShieldCheck size={14} />AI 结果需复核 · 完整录音发送至讯飞 LFASR 云端转写</span>
+          <span className="flex items-center gap-1.5"><ShieldCheck size={14} />AI 结果由审计人员判断 · 完整录音发送至讯飞 LFASR 云端转写</span>
           <span>MTA · AuditVoice Pro</span>
         </footer>
       </main>

@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  allFindingsConfirmed,
   buildTranscript,
   evidenceContext,
   formatTimestamp,
 } from "./workflow";
-import type { RCMRootAnalysis, TranscriptSegment } from "./types";
+import type { TranscriptSegment } from "./types";
 
 const segments: TranscriptSegment[] = [
   { start: 12.4, end: 15.9, speaker_id: "Speaker 0", text: "  请提供审批记录。 " },
@@ -44,40 +43,5 @@ describe("transcript workflow", () => {
       ["前一问", "前一答", "引用问题", "引用回答", "后一问", "后一答"],
     );
     expect(evidenceContext(conversation, "r1", 9, 10)).toBeNull();
-  });
-});
-
-describe("workpaper review", () => {
-  const analysis: RCMRootAnalysis = {
-    results: [
-      {
-        objective_no: "1",
-        current_control_activities: "",
-        control_frequency: "",
-        walkthrough_document: "",
-        control_gap: "",
-        deficiency: "无",
-        is_deficiency: false,
-        reference: "",
-        evidence: [],
-      },
-      {
-        objective_no: "2",
-        current_control_activities: "",
-        control_frequency: "",
-        walkthrough_document: "",
-        control_gap: "",
-        deficiency: "复核缺少书面证据",
-        is_deficiency: true,
-        reference: "00:01:15",
-        evidence: [],
-      },
-    ],
-  };
-
-  it("requires an auditor to confirm every RCM finding before export", () => {
-    expect(allFindingsConfirmed(analysis, ["1"])).toBe(false);
-    expect(allFindingsConfirmed(analysis, ["1", "2"])).toBe(true);
-    expect(allFindingsConfirmed(null, ["1", "2"])).toBe(false);
   });
 });

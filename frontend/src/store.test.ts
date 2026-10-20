@@ -41,17 +41,15 @@ function resetStore() {
 describe("audit workbench state", () => {
   beforeEach(resetStore);
 
-  it("invalidates findings and confirmations when an auditor edits transcript text", () => {
+  it("invalidates findings when an auditor edits transcript text", () => {
     const store = useAuditStore.getState();
     store.setSegments(segments);
     store.setAnalysis(analysis);
-    store.toggleConfirmed("1");
 
     useAuditStore.getState().editSegment(0, "已校对的访谈内容");
 
     expect(useAuditStore.getState().segments[0].text).toBe("已校对的访谈内容");
     expect(useAuditStore.getState().analysis).toBeNull();
-    expect(useAuditStore.getState().confirmedObjectiveNos).toEqual([]);
   });
 
   it("preserves speaker mapping when applying corrected transcript text", () => {
@@ -81,21 +79,33 @@ describe("audit workbench state", () => {
     expect(useAuditStore.getState().speakerMatches).toEqual([]);
   });
 
-  it("requires the edited finding to be confirmed again", () => {
+  it("updates a finding without requiring a confirmation state", () => {
     const store = useAuditStore.getState();
     store.setAnalysis(analysis);
-    store.toggleConfirmed("1");
 
     useAuditStore.getState().updateAnalysis("1", { control_gap: "发现新的差距" });
 
     expect(useAuditStore.getState().analysis?.results[0].control_gap).toBe("发现新的差距");
-    expect(useAuditStore.getState().confirmedObjectiveNos).toEqual([]);
   });
 
-  it("tracks all four selectable wizard steps", () => {
-    useAuditStore.getState().setCurrentStep(4);
+  it("removes only the selected analysis result", () => {
+    const store = useAuditStore.getState();
+    store.setAnalysis({
+      results: [
+        ...analysis.results,
+        { ...analysis.results[0], objective_no: "2" },
+      ],
+    });
 
-    expect(useAuditStore.getState().currentStep).toBe(4);
+    useAuditStore.getState().removeAnalysisResult("1");
+
+    expect(useAuditStore.getState().analysis?.results.map((result) => result.objective_no)).toEqual(["2"]);
+  });
+
+  it("tracks all five selectable wizard steps", () => {
+    useAuditStore.getState().setCurrentStep(5);
+
+    expect(useAuditStore.getState().currentStep).toBe(5);
   });
 
   it("keeps multiple source recordings and prevents colliding speaker identities", () => {

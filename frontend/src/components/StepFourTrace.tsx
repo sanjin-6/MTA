@@ -1,0 +1,268 @@
+import {
+  ArrowLeft,
+  ArrowRight,
+  Headphones,
+  Play,
+  Trash2,
+} from "lucide-react";
+import { useRef, useState } from "react";
+
+import type {
+  AudioSourceUrl,
+  EvidenceReference,
+  RCMObjective,
+  RCMRootAnalysis,
+  RCMRowAnalysis,
+  TranscriptSegment,
+} from "../types";
+import { evidenceContext, formatTimestamp } from "../workflow";
+
+function EvidenceContextCard({
+  evidence,
+  audioSources,
+  segments,
+  speakerNames,
+}: {
+  evidence: EvidenceReference;
+  audioSources: AudioSourceUrl[];
+  segments: TranscriptSegment[];
+  speakerNames: Record<string, string>;
+}) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const shouldPlay = useRef(false);
+  const [playError, setPlayError] = useState("");
+  const source = audioSources.find((item) => item.source_id === evidence.source_id);
+  const context = evidenceContext(segments, evidence.source_id, evidence.start, evidence.end);
+  const sourceLabel = source?.file.name || evidence.source_name || evidence.source_id;
+
+  const playContext = () => {
+    if (!audioRef.current || !source || !context) return;
+    setPlayError("");
+    if (audioRef.current.readyState < HTMLMediaElement.HAVE_METADATA) {
+      shouldPlay.current = true;
+      audioRef.current.load();
+      return;
+    }
+    audioRef.current.currentTime = context.start;
+    void audioRef.current.play().catch(() => {
+      setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。");
+    });
+  };
+
+  return (
+    <article className="rounded-lg border border-slate-200 bg-white p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="break-all text-xs font-bold text-slate-800">{sourceLabel}</p>
+          <p className="mt-1 text-[11px] text-slate-500">
+            证据时间 {formatTimestamp(evidence.start)}–{formatTimestamp(evidence.end)}
+            {context && ` · 对话上下文 ${formatTimestamp(context.start)}–${formatTimestamp(context.end)}`}
+          </p>
+        </div>
+        {source && context ? (
+          <button
+            type="button"
+            onClick={playContext}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+          >
+            <Play size={13} fill="currentColor" />播放上下文
+          </button>
+        ) : (
+          <span className="text-[11px] text-slate-500">无可播放录音或对话上下文</span>
+        )}
+      </div>
+
+      {context && (
+        <div className="mt-3 max-h-64 space-y-2 overflow-y-auto border-y border-slate-100 py-3">
+          {context.dialogue.map((segment, index) => (
+            <p key={`${segment.source_id}-${segment.start}-${index}`} className="text-xs leading-5 text-slate-700">
+              <span className="font-mono text-[10px] text-slate-400">{formatTimestamp(segment.start)}</span>{" "}
+              <strong>{speakerNames[segment.speaker_id] || segment.speaker_label || segment.speaker_id}：</strong>
+              {segment.text}
+            </p>
+          ))}
+        </div>
+      )}
+
+      {source && context && (
+        <audio
+          ref={audioRef}
+          controls
+          preload="none"
+          src={source.url}
+          onLoadedMetadata={(event) => {
+            if (!shouldPlay.current) return;
+            shouldPlay.current = false;
+            event.currentTarget.currentTime = context.start;
+            void event.currentTarget.play().catch(() => {
+              setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。");
+            });
+          }}
+          onTimeUpdate={(event) => {
+            if (event.currentTarget.currentTime >= context.end) event.currentTarget.pause();
+          }}
+          className="mt-3 h-8 w-full"
+          aria-label={`播放 ${sourceLabel} 的相关对话`}
+        />
+      )}
+      {playError && <p role="alert" className="mt-2 text-xs text-rose-700">{playError}</p>}
+    </article>
+  );
+}
+
+function TraceableConclusion({
+  label,
+  value,
+  evidence,
+  audioSources,
+  segments,
+  speakerNames,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  evidence: EvidenceReference[];
+  audioSources: AudioSourceUrl[];
+  segments: TranscriptSegment[];
+  speakerNames: Record<string, string>;
+  onChange: (value: string) => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const canTrace = evidence.length > 0;
+
+  return (
+    <div
+      className="relative min-w-0"
+      onMouseEnter={() => canTrace && setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => canTrace && setHovered(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setHovered(false);
+      }}
+    >
+      <label className="block">
+        <span className="flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+          {label}
+          {canTrace && <span className="normal-case tracking-normal text-blue-700">悬停查看 {evidence.length} 条来源</span>}
+        </span>
+        <textarea
+          aria-label={`${label}结论`}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          rows={Math.min(5, Math.max(2, value.split("\n").length))}
+          className="mt-1.5 w-full resize-y rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-5 text-slate-700 outline-none focus:border-blue-300 focus:ring-2 focus:ring-blue-100"
+        />
+      </label>
+      {hovered && canTrace && (
+        <div className="absolute left-0 top-full z-30 mt-2 max-h-[min(70vh,36rem)] w-[min(42rem,calc(100vw-3rem))] overflow-y-auto rounded-xl border border-blue-200 bg-blue-50 p-3 shadow-2xl">
+          <div className="mb-2 flex items-center gap-2 text-xs font-bold text-slate-800">
+            <Headphones size={14} className="text-blue-700" />
+            结论依据 · {evidence.length} 条录音证据及完整对话上下文
+          </div>
+          <div className="space-y-3">
+            {evidence.map((item, index) => (
+              <EvidenceContextCard
+                key={`${item.source_id}-${item.start}-${item.end}-${index}`}
+                evidence={item}
+                audioSources={audioSources}
+                segments={segments}
+                speakerNames={speakerNames}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function StepFourTrace({
+  audioSources,
+  objectives,
+  segments,
+  speakerNames,
+  analysis,
+  onUpdate,
+  onDelete,
+  onPrevious,
+  onNext,
+}: {
+  audioSources: AudioSourceUrl[];
+  objectives: RCMObjective[];
+  segments: TranscriptSegment[];
+  speakerNames: Record<string, string>;
+  analysis: RCMRootAnalysis | null;
+  onUpdate: (objectiveNo: string, update: Partial<RCMRowAnalysis>) => void;
+  onDelete: (objectiveNo: string) => void;
+  onPrevious: () => void;
+  onNext: () => void;
+}) {
+  const results = analysis?.results ?? [];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 04 · FINDING TRACEABILITY</p>
+        <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">RCM 归类结果与证据溯源</h1>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">
+          悬停任意归类结论查看它关联的全部录音来源和前后完整对话上下文；可直接试听对应时间段。结论可编辑，也可删除不需要的整条控制目标，不要求逐项确认。
+        </p>
+      </div>
+
+      {results.length ? results.map((result) => {
+        const objective = objectives.find((item) => item.objective_no === result.objective_no);
+        return (
+          <article key={result.objective_no} className="overflow-visible rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold uppercase tracking-wide text-slate-500">控制目标 {result.objective_no}</span>
+                  <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${result.is_deficiency ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"}`}>
+                    {result.is_deficiency ? "识别到缺陷" : "未识别到明确缺陷"}
+                  </span>
+                </div>
+                <h2 className="mt-2 text-sm font-bold leading-6 text-slate-900">{objective?.control_objective || `RCM 控制目标 ${result.objective_no}`}</h2>
+                {objective?.key_procedure && <p className="mt-1 text-xs text-slate-500">关键程序：{objective.key_procedure}</p>}
+              </div>
+              <button
+                type="button"
+                onClick={() => onDelete(result.objective_no)}
+                aria-label={`删除控制目标 ${result.objective_no} 的归类结论`}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+              >
+                <Trash2 size={14} />删除此条结论
+              </button>
+            </div>
+            <div className="grid gap-x-6 gap-y-4 px-5 py-5 md:grid-cols-2">
+              <TraceableConclusion label="实际控制活动" value={result.current_control_activities} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { current_control_activities: value })} />
+              <TraceableConclusion label="控制频率" value={result.control_frequency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { control_frequency: value })} />
+              <TraceableConclusion label="走访记录" value={result.walkthrough_document} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { walkthrough_document: value })} />
+              <TraceableConclusion label="控制差距" value={result.control_gap} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { control_gap: value })} />
+              <TraceableConclusion label="缺陷识别" value={result.deficiency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { deficiency: value, is_deficiency: Boolean(value.trim() && value.trim() !== "无") })} />
+              <TraceableConclusion label="访谈引用" value={result.reference} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { reference: value })} />
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={result.is_deficiency}
+                  onChange={(event) => onUpdate(result.objective_no, { is_deficiency: event.target.checked })}
+                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                />
+                标记为内控缺陷
+              </label>
+            </div>
+          </article>
+        );
+      }) : (
+        <section className="rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-12 text-center">
+          <h2 className="font-semibold text-slate-800">当前没有可溯源的归类结论</h2>
+          <p className="mt-2 text-sm text-slate-500">可返回 RCM 诊断步骤重新分析，或继续查看表格导出页面。</p>
+        </section>
+      )}
+
+      <div className="flex flex-col-reverse justify-between gap-3 sm:flex-row">
+        <button type="button" onClick={onPrevious} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><ArrowLeft size={16} />返回诊断</button>
+        <button type="button" onClick={onNext} className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700">下一步：表格导出<ArrowRight size={16} /></button>
+      </div>
+    </div>
+  );
+}
