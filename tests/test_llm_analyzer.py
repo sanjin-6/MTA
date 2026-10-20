@@ -510,7 +510,7 @@ def test_many_objectives_are_split_into_batches(
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
-    monkeypatch.setattr(llm_analyzer, "OBJECTIVES_PER_ANALYSIS_REQUEST", 2)
+    assert llm_analyzer.OBJECTIVES_PER_ANALYSIS_REQUEST == 2
     objectives = [
         RCMObjective(
             objective_no=str(index),
