@@ -3,11 +3,12 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from openai import APIStatusError, APITimeoutError, OpenAI, OpenAIError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
@@ -24,6 +25,8 @@ _TRANSCRIPT_LINE_PATTERN = re.compile(
     r"(?P<text>.*)$"
 )
 LLM_ANALYSIS_TIMEOUT_SECONDS = 180
+LLM_CONNECTION_RETRY_ATTEMPTS = 2
+LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS = 1
 TRANSCRIPT_CHUNK_MAX_CHARS = 3000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
 OBJECTIVES_PER_ANALYSIS_REQUEST = 2
@@ -288,36 +291,58 @@ def _analyze_rcm_batch(
         ]
         if progress_callback:
             progress_callback(35, "模型正在分析访谈并匹配 RCM 控制目标")
-        if provider == "qwen":
-            response_stream = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                response_format={"type": "json_object"},
-                stream=True,
-            )
-            content_parts: list[str] = []
-            with response_stream as stream:
-                for chunk in stream:
-                    if not chunk.choices:
-                        continue
-                    content = chunk.choices[0].delta.content
-                    if content:
-                        content_parts.append(content)
-            content = "".join(content_parts)
-            if not content:
-                raise LLMAnalysisError("The Qwen model did not return a JSON analysis.")
-            if progress_callback:
-                progress_callback(85, "模型已返回结果，正在校验证据来源")
-            analysis = RCMRootAnalysis.model_validate_json(content)
-        else:
+
+        def request_analysis() -> RCMRootAnalysis | None:
+            if provider == "qwen":
+                response_stream = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    stream=True,
+                )
+                content_parts: list[str] = []
+                with response_stream as stream:
+                    for chunk in stream:
+                        if not chunk.choices:
+                            continue
+                        content = chunk.choices[0].delta.content
+                        if content:
+                            content_parts.append(content)
+                content = "".join(content_parts)
+                if not content:
+                    raise LLMAnalysisError("The Qwen model did not return a JSON analysis.")
+                if progress_callback:
+                    progress_callback(85, "模型已返回结果，正在校验证据来源")
+                return RCMRootAnalysis.model_validate_json(content)
+
             response = client.beta.chat.completions.parse(
                 model=model,
                 messages=messages,
                 response_format=RCMRootAnalysis,
             )
-            analysis = response.choices[0].message.parsed
             if progress_callback:
                 progress_callback(85, "模型已返回结果，正在校验证据来源")
+            return response.choices[0].message.parsed
+
+        for attempt in range(LLM_CONNECTION_RETRY_ATTEMPTS + 1):
+            try:
+                analysis = request_analysis()
+                break
+            except APITimeoutError:
+                raise
+            except APIConnectionError as exc:
+                if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
+                    raise
+                delay = LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+                logger.warning(
+                    "%s analysis connection failed (attempt %d/%d); retrying in %d seconds (%s).",
+                    provider,
+                    attempt + 1,
+                    LLM_CONNECTION_RETRY_ATTEMPTS + 1,
+                    delay,
+                    type(exc).__name__,
+                )
+                time.sleep(delay)
     except APITimeoutError as exc:
         logger.error(
             "%s analysis request timed out after %s seconds.",
@@ -338,11 +363,23 @@ def _analyze_rcm_batch(
         raise LLMAnalysisError(
             _request_error_message(provider, exc.status_code)
         ) from exc
+    except APIConnectionError as exc:
+        logger.error(
+            "%s analysis could not connect after %d attempts (%s).",
+            provider,
+            LLM_CONNECTION_RETRY_ATTEMPTS + 1,
+            type(exc).__name__,
+        )
+        raise LLMAnalysisError(
+            f"The {provider} analysis request could not connect after "
+            f"{LLM_CONNECTION_RETRY_ATTEMPTS + 1} attempts. Check network access "
+            "and service availability."
+        ) from exc
     except OpenAIError as exc:
         logger.error("%s analysis request failed (%s).", provider, type(exc).__name__)
         raise LLMAnalysisError(
-            f"The {provider} analysis request could not connect. Check network access "
-            "and service availability."
+            f"The {provider} analysis request failed unexpectedly. Check the "
+            "model service configuration and logs."
         ) from exc
     except (json.JSONDecodeError, ValidationError) as exc:
         logger.error("%s returned invalid structured analysis (%s).", provider, type(exc).__name__)

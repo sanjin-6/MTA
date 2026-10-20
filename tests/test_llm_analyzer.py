@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from openai import APIStatusError, APITimeoutError
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from backend import llm_analyzer
 from backend.llm_analyzer import (
@@ -408,6 +408,85 @@ def test_qwen_analysis_timeout_returns_actionable_error(
     assert captured["timeout"] == 180
     assert captured["max_retries"] == 0
     assert "系统已自动拆分较长访谈" in str(exc_info.value)
+
+
+def test_qwen_analysis_retries_transient_connection_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    calls = 0
+    delays: list[int] = []
+    response_body = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+    request = httpx.Request("POST", "https://example.test")
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise APIConnectionError(request=request)
+        return _FakeCompletionStream(response_body)
+
+    monkeypatch.setattr(llm_analyzer, "time", SimpleNamespace(sleep=delays.append))
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="1",
+        key_procedure="",
+        worksheet_row=2,
+    )
+
+    analysis = analyze_rcm([objective], "访谈逐字稿")
+
+    assert analysis.results[0].objective_no == "1"
+    assert calls == 2
+    assert delays == [1]
+
+
+def test_qwen_connection_failure_stops_after_bounded_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    calls = 0
+    delays: list[int] = []
+    request = httpx.Request("POST", "https://example.test")
+
+    def fail_request(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        raise APIConnectionError(request=request)
+
+    monkeypatch.setattr(llm_analyzer, "time", SimpleNamespace(sleep=delays.append))
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=fail_request)
+            )
+        ),
+    )
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="1",
+        key_procedure="",
+        worksheet_row=2,
+    )
+
+    with pytest.raises(LLMAnalysisError, match="could not connect after 3 attempts"):
+        analyze_rcm([objective], "访谈逐字稿")
+
+    assert calls == 3
+    assert delays == [1, 2]
 
 
 def test_long_transcript_is_split_and_partial_findings_are_merged(
