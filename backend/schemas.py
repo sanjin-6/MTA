@@ -29,6 +29,19 @@ class RCMObjective(BaseModel):
     worksheet_row: int = Field(ge=1)
 
 
+class EvidenceReference(BaseModel):
+    source_id: str = Field(min_length=1)
+    source_name: str = ""
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def end_follows_start(self) -> "EvidenceReference":
+        if self.end <= self.start:
+            raise ValueError("Evidence end must be greater than its start.")
+        return self
+
+
 class RCMRowAnalysis(BaseModel):
     objective_no: str = Field(description="Exact objective identifier from the RCM")
     current_control_activities: str = Field(description="Control activities actually described in the interview")
@@ -38,6 +51,7 @@ class RCMRowAnalysis(BaseModel):
     deficiency: str = Field(description="Deficiency description, or '无' if none is evidenced")
     is_deficiency: bool
     reference: str = Field(description="Transcript timestamps supporting the conclusion, or '无'")
+    evidence: list[EvidenceReference] = Field(default_factory=list)
 
 
 class RCMRootAnalysis(BaseModel):

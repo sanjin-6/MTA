@@ -1,19 +1,17 @@
 import {
-  Activity,
   ArrowRight,
   AudioLines,
   Check,
   Circle,
   FileAudio2,
-  FileSpreadsheet,
   LoaderCircle,
   Play,
   Sparkles,
   UploadCloud,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
-import type { RCMObjective, TranscriptionJob } from "../types";
+import type { AudioSource, TranscriptionJob } from "../types";
 import VoiceprintManager from "./VoiceprintManager";
 
 function formatBytes(bytes: number): string {
@@ -21,40 +19,26 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function useObjectUrl(file: File | null) {
-  const [url, setUrl] = useState("");
-  useEffect(() => {
-    if (!file) {
-      setUrl("");
-      return;
-    }
-    const nextUrl = URL.createObjectURL(file);
-    setUrl(nextUrl);
-    return () => URL.revokeObjectURL(nextUrl);
-  }, [file]);
-  return url;
-}
-
 function UploadCard({
   title,
   description,
-  file,
+  files,
   accept,
   icon,
-  onFile,
+  onFiles,
 }: {
   title: string;
   description: string;
-  file: File | null;
+  files: File[];
   accept: string;
   icon: ReactNode;
-  onFile: (file: File) => void;
+  onFiles: (files: File[]) => void;
 }) {
   const [dragging, setDragging] = useState(false);
   return (
     <label
       className={`flex min-h-52 cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-5 py-6 text-center transition-colors ${
-        dragging ? "border-blue-400 bg-blue-50" : file ? "border-emerald-200 bg-emerald-50/60" : "border-slate-300 bg-slate-50 hover:border-blue-300 hover:bg-blue-50/50"
+        dragging ? "border-blue-400 bg-blue-50" : files.length ? "border-emerald-200 bg-emerald-50/60" : "border-slate-300 bg-slate-50 hover:border-blue-300 hover:bg-blue-50/50"
       }`}
       onDragOver={(event) => {
         event.preventDefault();
@@ -64,27 +48,28 @@ function UploadCard({
       onDrop={(event) => {
         event.preventDefault();
         setDragging(false);
-        const candidate = event.dataTransfer.files[0];
-        if (candidate) onFile(candidate);
+        const candidates = Array.from(event.dataTransfer.files);
+        if (candidates.length) onFiles(candidates);
       }}
     >
       <input
         className="sr-only"
         type="file"
+        multiple
         accept={accept}
         onChange={(event) => {
-          const candidate = event.currentTarget.files?.[0];
-          if (candidate) onFile(candidate);
+          const candidates = Array.from(event.currentTarget.files ?? []);
+          if (candidates.length) onFiles(candidates);
           event.currentTarget.value = "";
         }}
       />
-      <span className={`mb-3 grid h-12 w-12 place-items-center rounded-xl ${file ? "bg-emerald-100 text-emerald-700" : "bg-white text-blue-600 shadow-sm"}`}>
-        {file ? <Check size={22} /> : icon}
+      <span className={`mb-3 grid h-12 w-12 place-items-center rounded-xl ${files.length ? "bg-emerald-100 text-emerald-700" : "bg-white text-blue-600 shadow-sm"}`}>
+        {files.length ? <Check size={22} /> : icon}
       </span>
-      <strong className="text-sm font-semibold text-slate-800">{file ? file.name : title}</strong>
-      <span className="mt-1 text-xs leading-5 text-slate-500">{file ? `${formatBytes(file.size)} · 已就绪` : description}</span>
+      <strong className="text-sm font-semibold text-slate-800">{title}</strong>
+      <span className="mt-1 text-xs leading-5 text-slate-500">{files.length ? `已选择 ${files.length} 段录音 · ${formatBytes(files.reduce((total, file) => total + file.size, 0))}` : description}</span>
       <span className="mt-3 inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700">
-        <UploadCloud size={14} /> {file ? "点击更换文件" : "浏览或拖放文件"}
+        <UploadCloud size={14} /> {files.length ? "继续添加或拖放录音" : "选择多个文件或拖放录音"}
       </span>
     </label>
   );
@@ -98,35 +83,27 @@ const progressStages = [
 ];
 
 export default function StepOneUpload({
-  audioFile,
-  rcmFile,
-  objectives,
+  audioSources,
   job,
-  loadingRCM,
   working,
   apiOnline,
   demoMode,
-  onAudioFile,
-  onRCMFile,
-  onReadRCM,
+  onAudioFiles,
+  onRemoveAudio,
   onStart,
   onLoadDemo,
 }: {
-  audioFile: File | null;
-  rcmFile: File | null;
-  objectives: RCMObjective[];
+  audioSources: AudioSource[];
   job: TranscriptionJob | null;
-  loadingRCM: boolean;
   working: boolean;
   apiOnline: boolean | null;
   demoMode: boolean;
-  onAudioFile: (file: File) => void;
-  onRCMFile: (file: File) => void;
-  onReadRCM: () => void;
+  onAudioFiles: (files: File[]) => void;
+  onRemoveAudio: (sourceId: string) => void;
   onStart: () => void;
   onLoadDemo: () => void;
 }) {
-  const audioUrl = useObjectUrl(audioFile);
+  const audioFiles = audioSources.map((source) => source.file);
   const progress = job?.progress ?? 0;
   const currentStage = progressStages.reduce(
     (activeStage, stage, index) => progress >= stage.threshold ? index : activeStage,
@@ -137,9 +114,9 @@ export default function StepOneUpload({
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
-          <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 01 · PROJECT MATERIALS</p>
-          <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">文件与 RCM 绑定</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">上传访谈录音和控制矩阵工作簿；讯飞 LFASR 云端转写录音并进行说话人分离，再将带说话人和时间戳的逐字稿交由配置的 LLM（默认 Qwen3.5-Plus）分析。</p>
+          <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 01 · INTERVIEW AUDIO</p>
+          <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">上传访谈录音</h1>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">可一次选择多段访谈录音并逐段完成转录、说话人分离与校对。RCM 工作簿将在转录完成后单独绑定。</p>
         </div>
         <button type="button" onClick={onLoadDemo} className="self-start rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 sm:self-auto">
           载入 Demo 示例
@@ -149,14 +126,13 @@ export default function StepOneUpload({
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
         <div className="mb-5 flex items-center gap-2">
           <AudioLines size={18} className="text-blue-700" />
-          <h2 className="font-bold text-slate-900">访谈材料上传</h2>
-          <span className="ml-auto text-xs text-slate-500">MP3 / WAV / M4A · 最大 500 MB</span>
+          <h2 className="font-bold text-slate-900">访谈录音</h2>
+          <span className="ml-auto text-xs text-slate-500">MP3 / WAV / M4A · 单段最大 500 MB</span>
         </div>
         {demoMode ? (
           <div className="grid gap-4 sm:grid-cols-2">
             {[
               { icon: <FileAudio2 size={20} />, title: "2026_财务现金管理访谈_李经理.mp3", detail: "静态示例音频 · 不含实际录音" },
-              { icon: <FileSpreadsheet size={20} />, title: "3.RCM_20260716.xlsx", detail: `${objectives.length} 项演示控制目标 · 非真实工作簿` },
             ].map((item) => (
               <div key={item.title} className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50/60 p-4">
                 <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-white text-amber-700">{item.icon}</span>
@@ -165,36 +141,27 @@ export default function StepOneUpload({
             ))}
           </div>
         ) : (
-          <div className="grid gap-5 md:grid-cols-2">
+          <div className="grid gap-5">
             <UploadCard
-              title="上传访谈录音"
-              description="访谈原始音频 · MP3、WAV 或 M4A"
-              file={audioFile}
+              title="上传一段或多段访谈录音"
+              description="可多选或分批添加访谈原始音频"
+              files={audioFiles}
               accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4"
               icon={<FileAudio2 size={23} />}
-              onFile={onAudioFile}
-            />
-            <UploadCard
-              title="绑定 RCM 控制矩阵"
-              description="Excel 工作簿 · .xlsx · 最大 50 MB"
-              file={rcmFile}
-              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-              icon={<FileSpreadsheet size={23} />}
-              onFile={onRCMFile}
+              onFiles={onAudioFiles}
             />
           </div>
         )}
-        {audioFile && audioUrl && (
-          <div className="mt-4 flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:flex-row sm:items-center">
-            <div className="flex min-w-0 flex-1 items-center gap-3">
-              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg bg-blue-100 text-blue-700"><Play size={17} fill="currentColor" /></span>
-              <div className="min-w-0">
-                <p className="truncate text-sm font-semibold text-slate-800">{audioFile.name}</p>
-                <p className="text-xs text-slate-500">{formatBytes(audioFile.size)} · 原始音频</p>
-              </div>
-            </div>
-            <audio className="h-9 w-full sm:max-w-xs" controls src={audioUrl} aria-label="预览访谈录音" />
-          </div>
+        {!demoMode && audioSources.length > 0 && (
+          <ul className="mt-4 divide-y divide-slate-200 rounded-xl border border-slate-200">
+            {audioSources.map(({ source_id, file }, index) => (
+              <li key={source_id} className="flex items-center gap-3 px-4 py-3">
+                <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-700"><Play size={14} fill="currentColor" /></span>
+                <span className="min-w-0 flex-1"><strong className="block truncate text-sm text-slate-800">{index + 1}. {file.name}</strong><span className="text-xs text-slate-500">{formatBytes(file.size)}</span></span>
+                <button type="button" onClick={() => onRemoveAudio(source_id)} disabled={working} className="text-xs font-semibold text-rose-700 hover:text-rose-900 disabled:opacity-50">移除</button>
+              </li>
+            ))}
+          </ul>
         )}
         {!demoMode && (
           <p className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900">
@@ -205,47 +172,12 @@ export default function StepOneUpload({
 
       {!demoMode && <VoiceprintManager />}
 
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
-        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-          <div className="flex items-center gap-2">
-            <FileSpreadsheet size={18} className="text-blue-700" />
-            <h2 className="font-bold text-slate-900">RCM 矩阵绑定详情</h2>
-          </div>
-          <button
-            type="button"
-            onClick={onReadRCM}
-            disabled={!rcmFile || loadingRCM || apiOnline === false}
-            className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {loadingRCM ? <LoaderCircle className="animate-spin" size={15} /> : <Activity size={15} />}
-            {loadingRCM ? "正在解析工作簿…" : objectives.length ? `已读取 ${objectives.length} 个控制目标` : "读取 RCM 工作簿"}
-          </button>
-        </div>
-        {objectives.length > 0 ? (
-          <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
-            <div className="grid grid-cols-[80px_1fr] bg-slate-100 px-4 py-2.5 text-xs font-semibold text-slate-600">
-              <span>目标编号</span><span>控制目标</span>
-            </div>
-            {objectives.map((objective) => (
-              <div key={objective.objective_no} className="grid grid-cols-[80px_1fr] border-t border-slate-100 px-4 py-3 text-sm">
-                <span className="font-bold text-blue-800">{objective.objective_no}</span>
-                <span className="text-slate-700">{objective.control_objective}</span>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-5 text-center text-sm text-slate-500">
-            {rcmFile ? "读取 RCM 工作簿后，将在此展示矩阵控制目标。" : "上传 .xlsx 工作簿以查看控制目标绑定详情。"}
-          </div>
-        )}
-      </section>
-
       {working && job && (
         <section className="rounded-2xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm sm:p-7" aria-live="polite">
           <div className="flex items-center gap-3">
             <span className="grid h-10 w-10 place-items-center rounded-xl bg-blue-600 text-white"><LoaderCircle className="animate-spin" size={20} /></span>
             <div>
-              <h2 className="font-bold text-slate-900">正在进行智能分析</h2>
+              <h2 className="font-bold text-slate-900">正在转录访谈录音</h2>
               <p className="mt-0.5 text-sm text-slate-600">{job.message}</p>
             </div>
             <span className="ml-auto text-xl font-bold text-blue-700">{progress}%</span>
@@ -275,17 +207,17 @@ export default function StepOneUpload({
 
       <div className="flex flex-col items-center justify-between gap-4 rounded-2xl bg-slate-800 px-5 py-5 text-white shadow-sm sm:flex-row sm:px-7">
         <div>
-          <p className="font-semibold">材料已就绪，开始智能分析</p>
-          <p className="mt-1 text-xs text-slate-300">{demoMode ? "使用已加载的静态演示数据继续向导" : "讯飞 LFASR 云端转写与说话人分离 · 完成后自动进入校对"}</p>
+          <p className="font-semibold">录音已就绪，开始转录</p>
+          <p className="mt-1 text-xs text-slate-300">{demoMode ? "使用已加载的静态演示数据继续向导" : `共 ${audioSources.length} 段录音 · 转录后再绑定 RCM 工作簿`}</p>
         </div>
         <button
           type="button"
           onClick={onStart}
-          disabled={(!demoMode && (!audioFile || !rcmFile || objectives.length === 0 || apiOnline === false)) || working || loadingRCM}
+          disabled={(!demoMode && (!audioSources.length || apiOnline === false)) || working}
           className="inline-flex min-w-52 items-center justify-center gap-2 rounded-lg bg-blue-500 px-5 py-3 text-sm font-bold text-white shadow-sm transition-colors hover:bg-blue-400 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {working ? <LoaderCircle className="animate-spin" size={17} /> : <Sparkles size={17} />}
-          {working ? "正在智能分析…" : demoMode ? "继续 Demo 演示" : "开始智能分析"}
+          {working ? "正在转录…" : demoMode ? "继续 Demo 演示" : "开始转录"}
           {!working && <ArrowRight size={16} />}
         </button>
       </div>

@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import type { RefObject } from "react";
 
-import type { SpeakerMatch, TranscriptSegment } from "../types";
+import type { AudioSourceUrl, SpeakerMatch, TranscriptSegment } from "../types";
 import { formatTimestamp } from "../workflow";
 
 const speakerOptions: Record<string, string[]> = {
@@ -20,8 +20,8 @@ const speakerOptions: Record<string, string[]> = {
 };
 
 export default function StepTwoTranscript({
-  audioFile,
-  audioUrl,
+  audioSources,
+  activeAudioSourceId,
   audioElementRef,
   segments,
   speakerNames,
@@ -33,12 +33,13 @@ export default function StepTwoTranscript({
   onSpeakerChange,
   onEdit,
   onCorrect,
+  onSourceChange,
   onSeek,
   onPrevious,
   onNext,
 }: {
-  audioFile: File | null;
-  audioUrl: string;
+  audioSources: AudioSourceUrl[];
+  activeAudioSourceId: string | null;
   audioElementRef: RefObject<HTMLAudioElement | null>;
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
@@ -50,12 +51,15 @@ export default function StepTwoTranscript({
   onSpeakerChange: (speakerId: string, name: string) => void;
   onEdit: (index: number, text: string) => void;
   onCorrect: () => void;
-  onSeek: (seconds: number) => void;
+  onSourceChange: (sourceId: string) => void;
+  onSeek: (seconds: number, sourceId: string) => void;
   onPrevious: () => void;
   onNext: () => void;
 }) {
   const speakerIds = Array.from(new Set(segments.map((segment) => segment.speaker_id))).sort();
   const matchesBySpeaker = new Map(speakerMatches.map((match) => [match.speaker_id, match]));
+  const activeSource = audioSources.find((source) => source.source_id === activeAudioSourceId)
+    ?? audioSources[0];
 
   return (
     <div className="space-y-6">
@@ -128,21 +132,31 @@ export default function StepTwoTranscript({
         <div className="flex flex-col justify-between gap-3 border-b border-slate-200 bg-slate-50 px-5 py-4 sm:flex-row sm:items-center sm:px-7">
           <div>
             <h2 className="font-bold text-slate-900">访谈逐字稿</h2>
-            <p className="mt-1 text-xs text-slate-500">共 {segments.length} 条语音片段 · 点击时间戳定位原始录音</p>
+            <p className="mt-1 text-xs text-slate-500">共 {segments.length} 条语音片段，来自 {audioSources.length} 段录音 · 点击时间戳定位原始录音</p>
           </div>
-          <button
-            type="button"
-            onClick={onCorrect}
-            disabled={!segments.length || disabled || correctionDisabled || correcting}
-            className="inline-flex items-center justify-center gap-2 rounded-lg border border-blue-200 bg-white px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {correcting ? <LoaderCircle className="animate-spin" size={14} /> : <Sparkles size={14} />}
-            {correcting ? "正在进行术语校对…" : "AI 术语校对"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {audioSources.length > 1 && (
+              <label className="text-xs text-slate-500">
+                当前录音
+                <select value={activeSource?.source_id ?? ""} onChange={(event) => onSourceChange(event.target.value)} className="ml-2 max-w-52 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700">
+                  {audioSources.map((source) => <option key={source.source_id} value={source.source_id}>{source.file.name}</option>)}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              onClick={onCorrect}
+              disabled={!segments.length || disabled || correctionDisabled || correcting}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-blue-200 bg-white px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {correcting ? <LoaderCircle className="animate-spin" size={14} /> : <Sparkles size={14} />}
+              {correcting ? "正在进行术语校对…" : "AI 术语校对"}
+            </button>
+          </div>
         </div>
-        {audioFile && audioUrl && (
+        {activeSource && (
           <div className="border-b border-slate-100 px-5 py-3 sm:px-7">
-            <audio ref={audioElementRef} className="h-9 w-full" controls src={audioUrl} preload="metadata" aria-label="访谈录音播放器" />
+            <audio ref={audioElementRef} className="h-9 w-full" controls src={activeSource.url} preload="metadata" aria-label={`${activeSource.file.name}访谈录音播放器`} />
           </div>
         )}
         {correctionNotice && (
@@ -158,8 +172,8 @@ export default function StepTwoTranscript({
                 <article key={`${segment.speaker_id}-${segment.start}-${index}`} className="grid gap-3 px-5 py-4 transition-colors hover:bg-slate-50/70 sm:grid-cols-[100px_1fr] sm:gap-5 sm:px-7">
                   <button
                     type="button"
-                    onClick={() => onSeek(segment.start)}
-                    disabled={!audioFile}
+                    onClick={() => segment.source_id && onSeek(segment.start, segment.source_id)}
+                    disabled={!segment.source_id}
                     title="跳转到访谈录音中的此处"
                     className="flex h-fit items-center gap-1.5 text-left font-mono text-xs font-semibold text-blue-700 hover:text-blue-900 disabled:cursor-default disabled:text-slate-400"
                   >
@@ -170,6 +184,7 @@ export default function StepTwoTranscript({
                       <span className={`grid h-6 w-6 place-items-center rounded-full ${index % 2 ? "bg-violet-100 text-violet-700" : "bg-blue-100 text-blue-700"}`}><UserRound size={12} /></span>
                       <span className="text-xs font-semibold text-slate-700">{speakerName}</span>
                       <span className="text-[11px] text-slate-400">{formatTimestamp(segment.start)} – {formatTimestamp(segment.end)}</span>
+                      {segment.source_name && <span className="truncate text-[11px] text-slate-400">{segment.source_name}</span>}
                     </div>
                     <textarea
                       aria-label={`${speakerName}在${formatTimestamp(segment.start)}的转录文本`}

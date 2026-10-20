@@ -12,7 +12,7 @@ from backend.llm_analyzer import (
     _validate_analysis,
     analyze_rcm,
 )
-from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
+from backend.schemas import EvidenceReference, RCMObjective, RCMRootAnalysis, RCMRowAnalysis
 
 
 def _result(objective_no: str) -> RCMRowAnalysis:
@@ -58,6 +58,129 @@ def test_accepts_complete_analysis() -> None:
     analysis = RCMRootAnalysis(results=[_result("1")])
 
     assert _validate_analysis(analysis, objectives) == analysis
+
+
+def test_rejects_evidence_from_an_unknown_recording() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "evidence": [
+                        EvidenceReference(source_id="unknown", start=1, end=2)
+                    ]
+                }
+            )
+        ]
+    )
+
+    with pytest.raises(LLMAnalysisError, match="unknown recordings: unknown"):
+        _validate_analysis(
+            analysis,
+            objectives,
+            "[source_id=recording-1; file=interview.wav] [00:00:01-00:00:02]",
+        )
+
+
+def test_rejects_evidence_timestamps_outside_the_source_transcript() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            source_name="interview.wav",
+                            start=30,
+                            end=40,
+                        )
+                    ]
+                }
+            )
+        ]
+    )
+
+    with pytest.raises(LLMAnalysisError, match="timestamps outside the transcript"):
+        _validate_analysis(
+            analysis,
+            objectives,
+            "[source_id=recording-1; file=interview.wav] [00:00:01-00:00:05]",
+        )
+
+
+def test_binds_evidence_filename_to_its_source_identifier() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            source_name="model-invented.wav",
+                            start=2,
+                            end=4,
+                        )
+                    ]
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(
+        analysis,
+        objectives,
+        "[source_id=recording-1; file=actual.wav] [00:00:01-00:00:05]",
+    )
+
+    assert validated.results[0].evidence[0].source_name == "actual.wav"
+
+
+def test_rejects_classified_findings_without_playable_evidence() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={"current_control_activities": "每月完成对账"}
+            )
+        ]
+    )
+
+    with pytest.raises(LLMAnalysisError, match="without playable evidence: 1"):
+        _validate_analysis(
+            analysis,
+            objectives,
+            "[source_id=recording-1; file=interview.wav] [00:00:01-00:00:05]",
+        )
 
 
 def test_rejects_duplicate_objective_results() -> None:
@@ -155,6 +278,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"results"' in captured["messages"][1]["content"]
     assert '"current_control_activities"' in captured["messages"][1]["content"]
     assert '"is_deficiency":false' in captured["messages"][1]["content"]
+    assert '"source_name":"file name from transcript"' in captured["messages"][1]["content"]
     assert "访谈逐字稿" in captured["messages"][1]["content"]
     assert "未提及、证据不足或无法核实本身判为缺陷" in captured["messages"][1]["content"]
     assert "全部填空字串" in captured["messages"][1]["content"]

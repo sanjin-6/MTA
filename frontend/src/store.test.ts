@@ -20,6 +20,7 @@ const analysis: RCMRootAnalysis = {
       deficiency: "无",
       is_deficiency: false,
       reference: "00:00:01",
+      evidence: [],
     },
   ],
 };
@@ -28,7 +29,7 @@ function resetStore() {
   const state = useAuditStore.getState();
   state.setDemoMode(false);
   state.setCurrentStep(1);
-  state.setAudioFile(null);
+  state.setAudioSources([]);
   state.setRCMFile(null);
   state.setObjectives([]);
   state.setSegments([]);
@@ -75,7 +76,7 @@ describe("audit workbench state", () => {
       },
     ]);
 
-    useAuditStore.getState().setAudioFile(null);
+    useAuditStore.getState().setAudioSources([]);
 
     expect(useAuditStore.getState().speakerMatches).toEqual([]);
   });
@@ -95,6 +96,29 @@ describe("audit workbench state", () => {
     useAuditStore.getState().setCurrentStep(4);
 
     expect(useAuditStore.getState().currentStep).toBe(4);
+  });
+
+  it("keeps multiple source recordings and prevents colliding speaker identities", () => {
+    const store = useAuditStore.getState();
+    store.setAudioSources([
+      { source_id: "a", file: new File(["a"], "one.wav") },
+      { source_id: "b", file: new File(["b"], "two.wav") },
+    ]);
+    store.setSegments([
+      { ...segments[0], source_id: "a", source_name: "one.wav" },
+      {
+        ...segments[0],
+        source_id: "b",
+        source_name: "two.wav",
+        speaker_id: "b:Speaker 0",
+        speaker_label: "Speaker 0",
+      },
+    ]);
+
+    const state = useAuditStore.getState();
+    expect(state.audioSources).toHaveLength(2);
+    expect(Object.keys(state.speakerNames)).toEqual(["Speaker 0", "b:Speaker 0"]);
+    expect(state.speakerNames["b:Speaker 0"]).toBe("Speaker 0");
   });
 
   it("keeps clearly labeled demo findings available while speaker names update transcript output", () => {

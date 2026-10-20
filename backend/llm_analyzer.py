@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from collections import Counter
 
 from openai import APIStatusError, OpenAI, OpenAIError
@@ -9,6 +10,11 @@ from pydantic import ValidationError
 from backend.schemas import RCMObjective, RCMRootAnalysis
 
 logger = logging.getLogger(__name__)
+_SOURCE_TIMESTAMP_PATTERN = re.compile(
+    r"\[source_id=([^;\]]+);[^\n]*?\]\s*"
+    r"\[(\d{2}):(\d{2}):(\d{2})-(\d{2}):(\d{2}):(\d{2})\]"
+)
+_SOURCE_NAME_PATTERN = re.compile(r"\[source_id=([^;\]]+); file=([^\]]*)\]")
 
 
 class LLMConfigurationError(RuntimeError):
@@ -78,7 +84,9 @@ def _client_settings() -> tuple[str, str, str | None, str]:
 
 
 def _validate_analysis(
-    analysis: RCMRootAnalysis, objectives: list[RCMObjective]
+    analysis: RCMRootAnalysis,
+    objectives: list[RCMObjective],
+    transcript: str | None = None,
 ) -> RCMRootAnalysis:
     expected_in_order = [objective.objective_no for objective in objectives]
     expected = set(expected_in_order)
@@ -97,7 +105,87 @@ def _validate_analysis(
         problems.append("results are not in the original RCM order")
     if problems:
         raise LLMAnalysisError("The model returned an incomplete or invalid RCM mapping (" + "; ".join(problems) + ").")
+    if transcript is not None:
+        source_ids = set(re.findall(r"\[source_id=([^;\]]+);", transcript))
+        if source_ids:
+            source_names = {
+                source_id: source_name
+                for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript)
+            }
+            source_bounds: dict[str, tuple[float, float]] = {}
+            source_intervals: dict[str, list[tuple[float, float]]] = {}
+            for match in _SOURCE_TIMESTAMP_PATTERN.finditer(transcript):
+                source_id, *times = match.groups()
+                start = _timestamp_seconds(*times[:3])
+                end = _timestamp_seconds(*times[3:])
+                current = source_bounds.get(source_id)
+                source_bounds[source_id] = (
+                    min(start, current[0]) if current else start,
+                    max(end, current[1]) if current else end,
+                )
+                source_intervals.setdefault(source_id, []).append((start, end))
+            unknown_sources = sorted(
+                {
+                    evidence.source_id
+                    for result in analysis.results
+                    for evidence in result.evidence
+                    if evidence.source_id not in source_ids
+                }
+            )
+            if unknown_sources:
+                raise LLMAnalysisError(
+                    "The model returned evidence for unknown recordings: "
+                    + ", ".join(unknown_sources)
+                )
+            invalid_ranges = sorted(
+                {
+                    evidence.source_id
+                    for result in analysis.results
+                    for evidence in result.evidence
+                    if evidence.source_id not in source_bounds
+                    or evidence.start < source_bounds[evidence.source_id][0] - 1
+                    or evidence.end > source_bounds[evidence.source_id][1] + 1
+                    or not any(
+                        segment_start <= evidence.end
+                        and segment_end >= evidence.start
+                        for segment_start, segment_end in source_intervals.get(
+                            evidence.source_id, []
+                        )
+                    )
+                }
+            )
+            if invalid_ranges:
+                raise LLMAnalysisError(
+                    "The model returned evidence timestamps outside the transcript: "
+                    + ", ".join(invalid_ranges)
+                )
+            missing_evidence = sorted(
+                result.objective_no
+                for result in analysis.results
+                if (
+                    result.current_control_activities
+                    or result.walkthrough_document
+                    or result.control_gap
+                    or result.reference
+                    or (result.is_deficiency and result.deficiency)
+                )
+                and not result.evidence
+            )
+            if missing_evidence:
+                raise LLMAnalysisError(
+                    "The model returned classified findings without playable evidence: "
+                    + ", ".join(missing_evidence)
+                )
+            for result in analysis.results:
+                for evidence in result.evidence:
+                    evidence.source_name = source_names.get(
+                        evidence.source_id, evidence.source_name
+                    )
     return analysis
+
+
+def _timestamp_seconds(hours: str, minutes: str, seconds: str) -> float:
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
 
 
 def analyze_rcm(
@@ -134,13 +222,20 @@ def analyze_rcm(
         "繁体中文简洁记录访谈所述的流程/执行方式，不增加未提及事实。Reference 只引用逐字稿"
         "中可用的时间戳区间；没有可用时间戳则留空，不得编造引用。所有文字字段使用繁体中文"
         "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
+        "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名和时间范围；"
+        "start/end 是该录音内以秒为单位的数字，不得编造或跨录音拼接；"
+        "同一条分析可引用多个录音。若相关证据不足，evidence 使用空数组。"
         f"必须恰好输出 {len(objectives)} 条结果，一条 Control objective 对应一条，保持输入"
         "顺序、objective_no 原值不变，不得合并、遗漏或重复。只返回有效 JSON，不要 Markdown "
         "或说明，格式如下："
         '{"results":[{"objective_no":"exact RCM identifier",'
         '"current_control_activities":"string","control_frequency":"string",'
         '"walkthrough_document":"string","control_gap":"string","deficiency":"string",'
-        '"is_deficiency":false,"reference":"string"}]}. 所有文字字段均必须存在且为字串；'
+        '"is_deficiency":false,"reference":"string",'
+        '"evidence":[{"source_id":"source id from transcript",'
+        '"source_name":"file name from transcript","start":0.0,"end":5.0}]}]}. '
+        "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围。"
+        "所有文字字段均必须存在且为字串；"
         "没有适用内容时使用空字串，不要填写「未提及」或自行添加解释；is_deficiency 必须为 "
         "JSON 布林值。字段分别对应 RCM 表格的 Current Control Activities、Frequency of "
         "control activities、Walkthrough document、Control gap noted in walkthough document "
@@ -207,4 +302,4 @@ def analyze_rcm(
 
     if analysis is None:
         raise LLMAnalysisError(f"The {provider} model did not return a structured RCM analysis.")
-    return _validate_analysis(analysis, objectives)
+    return _validate_analysis(analysis, objectives, transcript)

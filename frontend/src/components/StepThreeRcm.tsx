@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Circle,
   ClipboardCheck,
+  FileSpreadsheet,
   LoaderCircle,
   RefreshCw,
   ShieldAlert,
@@ -112,24 +113,32 @@ function FindingCard({
 }
 
 export default function StepThreeRcm({
+  rcmFile,
   objectives,
   analysis,
   confirmedObjectiveNos,
   demoMode,
   analyzing,
   exporting,
+  loadingRCM,
+  onRCMFile,
+  onReadRCM,
   onAnalyze,
   onUpdate,
   onToggleConfirm,
   onPrevious,
   onNext,
 }: {
+  rcmFile: File | null;
   objectives: RCMObjective[];
   analysis: RCMRootAnalysis | null;
   confirmedObjectiveNos: string[];
   demoMode: boolean;
   analyzing: boolean;
   exporting: boolean;
+  loadingRCM: boolean;
+  onRCMFile: (file: File) => void;
+  onReadRCM: () => void;
   onAnalyze: () => void;
   onUpdate: (objectiveNo: string, update: Partial<RCMRowAnalysis>) => void;
   onToggleConfirm: (objectiveNo: string) => void;
@@ -143,9 +152,9 @@ export default function StepThreeRcm({
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
-          <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 03 · RCM RISK DIAGNOSIS</p>
-          <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">RCM 风险矩阵与缺陷诊断</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">结合校对后的访谈内容检查控制目标，逐项复核分析结论并补充审计底稿摘要。</p>
+          <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 03 · RCM BINDING & ANALYSIS</p>
+          <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">绑定 RCM 并分析风险矩阵</h1>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">转录与校对完成后再上传 RCM 工作簿。也可上传上一轮导出的 Excel，新的访谈分析将追加到已有底稿。</p>
         </div>
         <button type="button" onClick={onAnalyze} disabled={demoMode || analyzing || exporting || !objectives.length} className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">
           {analyzing ? <LoaderCircle className="animate-spin" size={16} /> : analysis ? <RefreshCw size={15} /> : <Sparkles size={16} />}
@@ -153,11 +162,49 @@ export default function StepThreeRcm({
         </button>
       </div>
 
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
+          <label className="min-w-0 flex-1">
+            <span className="flex items-center gap-2 text-sm font-bold text-slate-900"><FileSpreadsheet size={18} className="text-blue-700" />RCM 控制矩阵工作簿</span>
+            <input
+              type="file"
+              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) onRCMFile(file);
+                event.currentTarget.value = "";
+              }}
+              className="mt-3 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-blue-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-blue-800"
+            />
+            <span className="mt-1 block break-all text-xs text-slate-500">{rcmFile?.name ?? "选择 .xlsx 文件；如继续上一轮，请选择上一轮导出的 Excel 底稿。"}</span>
+          </label>
+          <button
+            type="button"
+            onClick={onReadRCM}
+            disabled={!rcmFile || loadingRCM || analyzing || exporting}
+            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {loadingRCM ? <LoaderCircle className="animate-spin" size={15} /> : <FileSpreadsheet size={15} />}
+            {loadingRCM ? "正在解析工作簿…" : objectives.length ? `已读取 ${objectives.length} 个目标` : "读取控制目标"}
+          </button>
+        </div>
+        {objectives.length > 0 && (
+          <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
+            <div className="grid grid-cols-[90px_1fr] bg-slate-100 px-4 py-2.5 text-xs font-semibold text-slate-600"><span>目标编号</span><span>控制目标</span></div>
+            {objectives.map((objective) => (
+              <div key={objective.objective_no} className="grid grid-cols-[90px_1fr] border-t border-slate-100 px-4 py-3 text-sm">
+                <span className="font-bold text-blue-800">{objective.objective_no}</span><span className="text-slate-700">{objective.control_objective}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
           <div>
             <p className="text-xs font-bold uppercase tracking-wide text-blue-700">CONTROL OBJECTIVES</p>
-            <h2 className="mt-1 font-bold text-slate-900">现金及资金管理 · 控制目标概览</h2>
+            <h2 className="mt-1 font-bold text-slate-900">控制目标概览</h2>
           </div>
           <span className="text-xs text-slate-500">{objectives.length} 项绑定 · {results.length} 项已诊断</span>
         </div>

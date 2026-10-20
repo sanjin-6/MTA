@@ -9,7 +9,7 @@ import StepOneUpload from "./components/StepOneUpload";
 import StepThreeRcm from "./components/StepThreeRcm";
 import StepTwoTranscript from "./components/StepTwoTranscript";
 import { useAuditStore } from "./store";
-import type { RCMRowAnalysis } from "./types";
+import type { AudioSourceUrl, RCMRowAnalysis, TranscriptSegment } from "./types";
 import { allFindingsConfirmed, buildTranscript } from "./workflow";
 
 const AUDIO_LIMIT = 500 * 1024 * 1024;
@@ -33,7 +33,7 @@ export default function App() {
   const {
     currentStep,
     demoMode,
-    audioFile,
+    audioSources,
     rcmFile,
     objectives,
     segments,
@@ -45,7 +45,9 @@ export default function App() {
     error,
     setCurrentStep,
     setDemoMode,
-    setAudioFile,
+    setAudioSources,
+    removeAudioSource,
+    startNewRound,
     setRCMFile,
     setObjectives,
     setSegments,
@@ -66,7 +68,9 @@ export default function App() {
   const [correctionNotice, setCorrectionNotice] = useState("");
   const [exportNotice, setExportNotice] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
-  const [audioUrl, setAudioUrl] = useState("");
+  const [audioSourceUrls, setAudioSourceUrls] = useState<AudioSourceUrl[]>([]);
+  const [activeAudioSourceId, setActiveAudioSourceId] = useState<string | null>(null);
+  const [pendingSeek, setPendingSeek] = useState<{ sourceId: string; seconds: number } | null>(null);
 
   const working = job?.status === "queued" || job?.status === "running";
   const readyToExport = allFindingsConfirmed(analysis, confirmedObjectiveNos);
@@ -87,14 +91,37 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!audioFile) {
-      setAudioUrl("");
+    const sources = audioSources.map((source) => ({
+      ...source,
+      url: URL.createObjectURL(source.file),
+    }));
+    setAudioSourceUrls(sources);
+    setActiveAudioSourceId((current) =>
+      current && sources.some((source) => source.source_id === current)
+        ? current
+        : sources[0]?.source_id ?? null,
+    );
+    return () => sources.forEach((source) => URL.revokeObjectURL(source.url));
+  }, [audioSources]);
+
+  useEffect(() => {
+    if (!pendingSeek || activeAudioSourceId !== pendingSeek.sourceId) return;
+    const player = audioRef.current;
+    const source = audioSourceUrls.find((item) => item.source_id === pendingSeek.sourceId);
+    if (!player || !source) return;
+
+    const seekAndPlay = () => {
+      player.currentTime = pendingSeek.seconds;
+      void player.play();
+      setPendingSeek(null);
+    };
+    if (player.currentSrc === source.url && player.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      seekAndPlay();
       return;
     }
-    const nextUrl = URL.createObjectURL(audioFile);
-    setAudioUrl(nextUrl);
-    return () => URL.revokeObjectURL(nextUrl);
-  }, [audioFile]);
+    player.addEventListener("loadedmetadata", seekAndPlay, { once: true });
+    return () => player.removeEventListener("loadedmetadata", seekAndPlay);
+  }, [activeAudioSourceId, audioSourceUrls, pendingSeek]);
 
   const clearDemoData = () => {
     setDemoMode(false);
@@ -107,19 +134,26 @@ export default function App() {
     setExportNotice("");
   };
 
-  const onAudioFile = (file: File) => {
-    if (file.size > AUDIO_LIMIT) {
-      setError("音频文件不能超过 500 MB。");
-      return;
-    }
-    if (!/\.(mp3|wav|m4a)$/i.test(file.name)) {
-      setError("请上传 MP3、WAV 或 M4A 音频。");
+  const onAudioFiles = (files: File[]) => {
+    const invalidFile = files.find(
+      (file) => file.size > AUDIO_LIMIT || !/\.(mp3|wav|m4a)$/i.test(file.name),
+    );
+    if (invalidFile) {
+      setError(
+        invalidFile.size > AUDIO_LIMIT
+          ? `音频文件 ${invalidFile.name} 不能超过 500 MB。`
+          : `文件 ${invalidFile.name} 不是 MP3、WAV 或 M4A 音频。`,
+      );
       return;
     }
     if (demoMode) clearDemoData();
     setError(null);
     setCorrectionNotice("");
-    setAudioFile(file);
+    const additions = files.map((file) => ({
+      source_id: crypto.randomUUID(),
+      file,
+    }));
+    setAudioSources([...useAuditStore.getState().audioSources, ...additions]);
   };
 
   const onRCMFile = (file: File) => {
@@ -153,9 +187,9 @@ export default function App() {
   };
 
   const startTranscription = async () => {
-    if (!audioFile || !rcmFile || !objectives.length) return;
+    if (!audioSources.length) return;
     const authorized = window.confirm(
-      "转录会将标准化后的完整访谈录音上传至讯飞 LFASR 公有云。如果已登记声纹，还会将每位说话人的一个最长片段（最多 12 秒）发送至讯飞声纹服务查询候选身份。请确认你已获准将录音和相关声纹信息用于云端处理。",
+      `转录会依次将 ${audioSources.length} 段标准化后的完整访谈录音上传至讯飞 LFASR 公有云。如果已登记声纹，还会将每位说话人的一个最长片段（最多 12 秒）发送至讯飞声纹服务查询候选身份。请确认你已获准将录音和相关声纹信息用于云端处理。`,
     );
     if (!authorized) return;
     setError(null);
@@ -167,18 +201,39 @@ export default function App() {
       message: "正在上传音频",
     });
     try {
-      const transcript = await transcribeWithProgress(audioFile, setJob);
-      if (!transcript.segments.length) {
-        throw new Error("语音识别未返回有效逐字稿。请检查录音内容后重试。");
+      const allSegments: TranscriptSegment[] = [];
+      const allSpeakerMatches = [];
+      for (const [index, source] of audioSources.entries()) {
+        const transcript = await transcribeWithProgress(source.file, (update) => {
+          setJob({
+            ...update,
+            progress: Math.round(((index + update.progress / 100) / audioSources.length) * 100),
+            message: `第 ${index + 1}/${audioSources.length} 段 · ${source.file.name} · ${update.message}`,
+          });
+        });
+        if (!transcript.segments.length) {
+          throw new Error(`录音 ${source.file.name} 未返回有效逐字稿。请检查录音内容后重试。`);
+        }
+        allSegments.push(...transcript.segments.map((segment) => ({
+          ...segment,
+          source_id: source.source_id,
+          source_name: source.file.name,
+          speaker_label: segment.speaker_id,
+          speaker_id: `${source.source_id}:${segment.speaker_id}`,
+        })));
+        allSpeakerMatches.push(...(transcript.speaker_matches ?? []).map((match) => ({
+          ...match,
+          speaker_id: `${source.source_id}:${match.speaker_id}`,
+        })));
       }
-      setSegments(transcript.segments);
-      setSpeakerMatches(transcript.speaker_matches ?? []);
+      setSegments(allSegments);
+      setSpeakerMatches(allSpeakerMatches);
       setJob({
         job_id: useAuditStore.getState().job?.job_id ?? "",
         status: "completed",
         progress: 100,
-        message: "转录完成，正在进入校对",
-        segments: transcript.segments,
+        message: "所有录音转录完成，正在进入校对",
+        segments: allSegments,
       });
       setCurrentStep(2);
     } catch (caught) {
@@ -197,16 +252,16 @@ export default function App() {
   const analyze = async () => {
     if (demoMode) return;
     if (!rcmFile || !objectives.length) {
-      setError("请先返回第一步上传并读取 RCM 工作簿。");
-      setCurrentStep(1);
+      setError("请先上传并读取 RCM 工作簿。");
+      setCurrentStep(3);
       return;
     }
     if (!segments.length) {
       setError("尚无可分析的逐字稿，请先完成音频转录。");
-      setCurrentStep(1);
+      setCurrentStep(2);
       return;
     }
-    const transcript = buildTranscript(segments, speakerNames);
+    const transcript = buildTranscript(segments, speakerNames, true);
     if (!transcript) {
       setError("逐字稿为空，请先校对识别文本。");
       return;
@@ -285,7 +340,7 @@ export default function App() {
 
   const loadDemo = () => {
     setError(null);
-    setAudioFile(null);
+    setAudioSources([]);
     setRCMFile(null);
     setDemoMode(true);
     setObjectives(demoObjectives);
@@ -305,11 +360,9 @@ export default function App() {
     setCurrentStep(2);
   };
 
-  const seekAudio = useCallback((seconds: number) => {
-    const player = audioRef.current;
-    if (!player) return;
-    player.currentTime = seconds;
-    void player.play();
+  const seekAudio = useCallback((seconds: number, sourceId: string) => {
+    setActiveAudioSourceId(sourceId);
+    setPendingSeek({ sourceId, seconds });
   }, []);
 
   const updateFinding = (objectiveNo: string, update: Partial<RCMRowAnalysis>) => {
@@ -330,25 +383,21 @@ export default function App() {
         )}
         {currentStep === 1 && (
           <StepOneUpload
-            audioFile={audioFile}
-            rcmFile={rcmFile}
-            objectives={objectives}
+            audioSources={audioSources}
             job={job}
-            loadingRCM={loadingRCM}
             working={working}
             apiOnline={apiOnline}
             demoMode={demoMode}
-            onAudioFile={onAudioFile}
-            onRCMFile={onRCMFile}
-            onReadRCM={() => void readRCM()}
+            onAudioFiles={onAudioFiles}
+            onRemoveAudio={removeAudioSource}
             onStart={() => demoMode ? setCurrentStep(2) : void startTranscription()}
             onLoadDemo={loadDemo}
           />
         )}
         {currentStep === 2 && (
           <StepTwoTranscript
-            audioFile={audioFile}
-            audioUrl={audioUrl}
+            audioSources={audioSourceUrls}
+            activeAudioSourceId={activeAudioSourceId}
             audioElementRef={audioRef}
             segments={segments}
             speakerNames={speakerNames}
@@ -368,6 +417,7 @@ export default function App() {
               editSegment(index, text);
             }}
             onCorrect={() => void runTranscriptCorrection()}
+            onSourceChange={setActiveAudioSourceId}
             onSeek={seekAudio}
             onPrevious={() => setCurrentStep(1)}
             onNext={() => {
@@ -378,12 +428,16 @@ export default function App() {
         )}
         {currentStep === 3 && (
           <StepThreeRcm
+            rcmFile={rcmFile}
             objectives={objectives}
             analysis={analysis}
             confirmedObjectiveNos={confirmedObjectiveNos}
             demoMode={demoMode}
             analyzing={analyzing}
             exporting={exporting}
+            loadingRCM={loadingRCM}
+            onRCMFile={onRCMFile}
+            onReadRCM={() => void readRCM()}
             onAnalyze={() => void analyze()}
             onUpdate={updateFinding}
             onToggleConfirm={(objectiveNo) => {
@@ -399,7 +453,7 @@ export default function App() {
         )}
         {currentStep === 4 && (
           <StepFourExport
-            audioFile={audioFile}
+            audioSources={audioSourceUrls}
             rcmFile={rcmFile}
             objectives={objectives}
             segments={segments}
@@ -411,6 +465,12 @@ export default function App() {
             exportNotice={exportNotice}
             onExport={() => void downloadWorkpaper()}
             onPrevious={() => setCurrentStep(3)}
+            onNewRound={() => {
+              startNewRound();
+              setCurrentStep(1);
+              setCorrectionNotice("");
+              setExportNotice("");
+            }}
           />
         )}
         <footer className="mt-10 flex flex-col items-center justify-between gap-2 border-t border-slate-200 pt-5 text-xs text-slate-500 sm:flex-row">

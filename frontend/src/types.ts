@@ -10,6 +10,18 @@ export interface TranscriptSegment {
   end: number;
   speaker_id: string;
   text: string;
+  source_id?: string;
+  source_name?: string;
+  speaker_label?: string;
+}
+
+export interface AudioSource {
+  source_id: string;
+  file: File;
+}
+
+export interface AudioSourceUrl extends AudioSource {
+  url: string;
 }
 
 export interface TranscriptResponse {
@@ -37,6 +49,14 @@ export interface RCMRowAnalysis {
   deficiency: string;
   is_deficiency: boolean;
   reference: string;
+  evidence: EvidenceReference[];
+}
+
+export interface EvidenceReference {
+  source_id: string;
+  source_name?: string;
+  start: number;
+  end: number;
 }
 
 export interface RCMRootAnalysis {

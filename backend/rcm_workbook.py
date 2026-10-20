@@ -9,7 +9,10 @@ from openpyxl import load_workbook
 from openpyxl.styles import PatternFill
 from openpyxl.workbook.workbook import Workbook
 
-from backend.schemas import RCMObjective, RCMRootAnalysis
+from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
+
+_EXPORT_HISTORY_SHEET = "__MTA_EXPORT_HISTORY__"
+_EXPORT_HISTORY_HEADER = "MTA workpaper export history"
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,21 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
 
 def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
     workbook = _open_workbook(source)
+    history = workbook[_EXPORT_HISTORY_SHEET] if _EXPORT_HISTORY_SHEET in workbook.sheetnames else None
+    if history is not None and (
+        history.sheet_state != "hidden"
+        or history["A1"].value != _EXPORT_HISTORY_HEADER
+    ):
+        raise ValueError(
+            f"The workbook uses the reserved worksheet name {_EXPORT_HISTORY_SHEET}."
+        )
+    is_follow_up_export = bool(
+        history is not None
+        and history.sheet_state == "hidden"
+        and history["A1"].value == _EXPORT_HISTORY_HEADER
+        and history.max_row > 1
+    )
+    batch_number = history.max_row if is_follow_up_export and history is not None else 1
     layout = _find_layout(workbook)
     worksheet = workbook[layout.sheet_name]
     objectives = read_rcm_objectives(source)
@@ -190,25 +208,49 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
                 (layout.walkthrough_column, result.walkthrough_document),
                 (layout.gap_column, result.control_gap),
                 (layout.deficiency_column, result.deficiency),
-                (layout.reference_column, result.reference),
+                (layout.reference_column, _reference_with_sources(result)),
             )
             for column, value in values:
                 if column is not None:
-                    worksheet.cell(row_number, column).value = value
+                    cell = worksheet.cell(row_number, column)
+                    cell.value = _append_analysis(
+                        cell.value, value, batch_number, is_follow_up_export
+                    )
             deficiency_cell = (
                 worksheet.cell(row_number, layout.deficiency_column)
                 if layout.deficiency_column is not None
                 else None
             )
         else:
-            worksheet.cell(row_number, 8).value = (
-                f"当前控制活动：{result.current_control_activities}\n"
-                f"控制频率：{result.control_frequency}\n"
-                f"走访记录：{result.walkthrough_document}"
+            activity_cell = worksheet.cell(row_number, 8)
+            activity_cell.value = _append_analysis(
+                activity_cell.value,
+                (
+                    f"当前控制活动：{result.current_control_activities}\n"
+                    f"控制频率：{result.control_frequency}\n"
+                    f"走访记录：{result.walkthrough_document}"
+                ),
+                batch_number,
+                is_follow_up_export,
             )
-            worksheet.cell(row_number, 9).value = result.control_gap
-            worksheet.cell(row_number, 10).value = result.deficiency
-            worksheet.cell(row_number, 11).value = result.reference
+            gap_cell = worksheet.cell(row_number, 9)
+            gap_cell.value = _append_analysis(
+                gap_cell.value, result.control_gap, batch_number, is_follow_up_export
+            )
+            deficiency_value = worksheet.cell(row_number, 10)
+            deficiency_value.value = _append_analysis(
+                deficiency_value.value,
+                result.deficiency,
+                batch_number,
+                is_follow_up_export,
+            )
+            reference_cell = worksheet.cell(row_number, 11)
+            reference_cell.value = _append_analysis(
+                reference_cell.value,
+                _reference_with_sources(result),
+                batch_number,
+                is_follow_up_export,
+            )
             deficiency_cell = worksheet.cell(row_number, 10)
 
         if result.is_deficiency and deficiency_cell is not None:
@@ -218,6 +260,35 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             font.color = "9C0006"
             deficiency_cell.font = font
 
+    if history is None:
+        history = workbook.create_sheet(_EXPORT_HISTORY_SHEET)
+        history.sheet_state = "hidden"
+        history["A1"] = _EXPORT_HISTORY_HEADER
+    history.append([f"访谈批次 {batch_number}"])
+
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()
+
+
+def _append_analysis(
+    existing: object,
+    new_value: str,
+    batch_number: int,
+    is_follow_up_export: bool,
+) -> str:
+    previous = str(existing).strip() if existing is not None else ""
+    current = new_value.strip()
+    if not is_follow_up_export or not previous or not current:
+        return current or previous
+    return f"{previous}\n\n【访谈批次 {batch_number}】\n{current}"
+
+
+def _reference_with_sources(result: RCMRowAnalysis) -> str:
+    references = [result.reference.strip()] if result.reference.strip() else []
+    references.extend(
+        f"{evidence.source_name or '录音'} [{evidence.source_id}] "
+        f"{evidence.start:g}s–{evidence.end:g}s"
+        for evidence in result.evidence
+    )
+    return "\n".join(references)

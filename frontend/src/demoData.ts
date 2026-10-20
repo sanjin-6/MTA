@@ -73,6 +73,7 @@ export const demoAnalysis: RCMRootAnalysis = {
       deficiency: "未识别到明确内控缺陷。",
       is_deficiency: false,
       reference: "00:02:18",
+      evidence: [],
     },
     {
       objective_no: "B2",
@@ -83,6 +84,7 @@ export const demoAnalysis: RCMRootAnalysis = {
       deficiency: "出纳可使用财务总监备用 UKey 单人完成支付，存在绕过事前审批及职责分离控制的风险。",
       is_deficiency: true,
       reference: "00:05:04",
+      evidence: [],
     },
     {
       objective_no: "B3",
@@ -93,6 +95,7 @@ export const demoAnalysis: RCMRootAnalysis = {
       deficiency: "银行余额调节表的独立复核未形成稳定、可验证的书面记录。",
       is_deficiency: true,
       reference: "00:06:16",
+      evidence: [],
     },
     {
       objective_no: "B4",
@@ -103,6 +106,7 @@ export const demoAnalysis: RCMRootAnalysis = {
       deficiency: "未识别到明确内控缺陷。",
       is_deficiency: false,
       reference: "访谈摘要",
+      evidence: [],
     },
     {
       objective_no: "B5",
@@ -113,6 +117,7 @@ export const demoAnalysis: RCMRootAnalysis = {
       deficiency: "未识别到明确内控缺陷。",
       is_deficiency: false,
       reference: "访谈摘要",
+      evidence: [],
     },
     {
       objective_no: "B6",
@@ -123,6 +128,7 @@ export const demoAnalysis: RCMRootAnalysis = {
       deficiency: "未识别到明确内控缺陷。",
       is_deficiency: false,
       reference: "访谈摘要",
+      evidence: [],
     },
   ],
 };

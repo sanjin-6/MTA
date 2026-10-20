@@ -5,14 +5,112 @@ import {
   FileSpreadsheet,
   FileText,
   LoaderCircle,
+  Play,
   Printer,
+  RotateCcw,
   ShieldCheck,
 } from "lucide-react";
+import { useRef, useState } from "react";
 
-import type { RCMObjective, RCMRootAnalysis, TranscriptSegment } from "../types";
+import type {
+  AudioSourceUrl,
+  EvidenceReference,
+  RCMObjective,
+  RCMRootAnalysis,
+  TranscriptSegment,
+} from "../types";
+import { evidenceContext, formatTimestamp } from "../workflow";
+
+function EvidencePlayback({
+  evidence,
+  audioSources,
+  segments,
+  speakerNames,
+}: {
+  evidence: EvidenceReference;
+  audioSources: AudioSourceUrl[];
+  segments: TranscriptSegment[];
+  speakerNames: Record<string, string>;
+}) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const pendingPlayback = useRef(false);
+  const [hovered, setHovered] = useState(false);
+  const [playError, setPlayError] = useState("");
+  const source = audioSources.find((item) => item.source_id === evidence.source_id);
+  const context = evidenceContext(segments, evidence.source_id, evidence.start, evidence.end);
+  if (!source || !context) return null;
+
+  const playEvidence = () => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    setPlayError("");
+    if (audio.readyState < HTMLMediaElement.HAVE_METADATA) {
+      pendingPlayback.current = true;
+      audio.load();
+      return;
+    }
+    audio.currentTime = context.start;
+    void audio.play().catch(() => setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。"));
+  };
+
+  return (
+    <div
+      className="group relative"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setHovered(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setHovered(false);
+      }}
+    >
+      <span className="inline-flex items-center gap-1 rounded-md bg-blue-50 px-2 py-1 text-left text-[11px] font-semibold text-blue-800">
+        <Play size={11} fill="currentColor" />
+        {source.file.name} · {formatTimestamp(evidence.start)}
+      </span>
+      {hovered && (
+        <div className="mt-2 w-full min-w-64 rounded-xl border border-slate-200 bg-white p-4 text-left shadow-xl">
+          <p className="text-xs font-bold text-slate-800">录音证据 · {source.file.name}</p>
+          <p className="mt-1 text-[11px] text-slate-500">
+            引用 {formatTimestamp(evidence.start)}–{formatTimestamp(evidence.end)} · 播放上下文 {formatTimestamp(context.start)}–{formatTimestamp(context.end)}
+          </p>
+          <div className="mt-3 max-h-44 space-y-2 overflow-y-auto border-y border-slate-100 py-2">
+            {context.dialogue.map((segment, index) => (
+              <p key={`${segment.start}-${index}`} className="text-xs leading-5 text-slate-700">
+                <span className="font-mono text-[10px] text-slate-400">{formatTimestamp(segment.start)}</span>{" "}
+                <strong>{speakerNames[segment.speaker_id] || segment.speaker_label || segment.speaker_id}：</strong>
+                {segment.text}
+              </p>
+            ))}
+          </div>
+          <audio
+            ref={audioRef}
+            controls
+            preload="none"
+            src={source.url}
+            onLoadedMetadata={(event) => {
+              if (!pendingPlayback.current) return;
+              pendingPlayback.current = false;
+              event.currentTarget.currentTime = context.start;
+              void event.currentTarget.play().catch(() => setPlayError("浏览器无法播放此录音，请检查音频格式或浏览器权限。"));
+            }}
+            onTimeUpdate={(event) => {
+              if (event.currentTarget.currentTime >= context.end) event.currentTarget.pause();
+            }}
+            className="mt-3 h-8 w-full"
+            aria-label={`播放 ${source.file.name} 中的访谈证据`}
+          />
+          <button type="button" onClick={playEvidence} className="mt-2 text-xs font-semibold text-blue-700 hover:underline">
+            播放所选对话上下文
+          </button>
+          {playError && <p role="alert" className="mt-2 text-xs text-rose-700">{playError}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function StepFourExport({
-  audioFile,
+  audioSources,
   rcmFile,
   objectives,
   segments,
@@ -24,8 +122,9 @@ export default function StepFourExport({
   exportNotice,
   onExport,
   onPrevious,
+  onNewRound,
 }: {
-  audioFile: File | null;
+  audioSources: AudioSourceUrl[];
   rcmFile: File | null;
   objectives: RCMObjective[];
   segments: TranscriptSegment[];
@@ -37,10 +136,13 @@ export default function StepFourExport({
   exportNotice: string;
   onExport: () => void;
   onPrevious: () => void;
+  onNewRound: () => void;
 }) {
   const results = analysis?.results ?? [];
   const deficiencies = results.filter((result) => result.is_deficiency);
-  const sourceName = demoMode ? "2026_财务现金管理访谈_李经理.mp3" : audioFile?.name || "未提供";
+  const sourceName = demoMode
+    ? "2026_财务现金管理访谈_李经理.mp3"
+    : audioSources.map((source) => source.file.name).join("、") || "未提供";
   const matrixName = demoMode ? "3.RCM_20260716.xlsx" : rcmFile?.name || "未提供";
   const objectiveName = objectives[0]?.control_objective || "现金及资金管理";
   const summary = demoMode
@@ -53,7 +155,7 @@ export default function StepFourExport({
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 04 · WORKPAPER EXPORT</p>
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">穿行底稿预览与导出</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">检查本次审计工作底稿内容。真实项目导出 Excel；演示模式下载标注为示例的 HTML 预览文件。</p>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">查看本轮完整归类内容与可回听证据。导出后开始新一轮，并在 RCM 步骤重新上传导出的 Excel，即可将新分析追加为下一批次。</p>
         </div>
         <button type="button" onClick={onExport} disabled={exporting || !analysis || (!demoMode && !readyToExport)} className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50">
           {exporting ? <LoaderCircle className="animate-spin" size={16} /> : demoMode ? <Download size={16} /> : <FileSpreadsheet size={16} />}
@@ -105,17 +207,35 @@ export default function StepFourExport({
           <section>
             <h3 className="border-b border-slate-300 pb-2 text-sm font-bold text-slate-900">三、RCM 控制执行与缺陷识别</h3>
             <div className="mt-3 overflow-x-auto">
-              <table className="w-full min-w-[540px] border-collapse text-left text-[11px] leading-5">
-                <thead><tr className="bg-slate-100 text-slate-700"><th className="border border-slate-300 px-2 py-2">目标</th><th className="border border-slate-300 px-2 py-2">控制活动 / 摘要</th><th className="border border-slate-300 px-2 py-2">缺陷识别</th></tr></thead>
+              <table className="w-full min-w-[1250px] border-collapse text-left text-[11px] leading-5">
+                <thead><tr className="bg-slate-100 text-slate-700"><th className="border border-slate-300 px-2 py-2">目标编号</th><th className="border border-slate-300 px-2 py-2">控制目标</th><th className="border border-slate-300 px-2 py-2">实际控制活动</th><th className="border border-slate-300 px-2 py-2">控制频率</th><th className="border border-slate-300 px-2 py-2">走访记录</th><th className="border border-slate-300 px-2 py-2">控制差距</th><th className="border border-slate-300 px-2 py-2">缺陷识别</th><th className="border border-slate-300 px-2 py-2">证据来源</th></tr></thead>
                 <tbody>
                   {results.length ? results.map((result) => (
                     <tr key={result.objective_no} className="align-top">
                       <td className="border border-slate-300 px-2 py-2 font-semibold">{result.objective_no}</td>
-                      <td className="border border-slate-300 px-2 py-2">{result.walkthrough_document || result.current_control_activities}</td>
+                      <td className="border border-slate-300 px-2 py-2">{objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective}</td>
+                      <td className="border border-slate-300 px-2 py-2">{result.current_control_activities}</td>
+                      <td className="border border-slate-300 px-2 py-2">{result.control_frequency}</td>
+                      <td className="border border-slate-300 px-2 py-2">{result.walkthrough_document}</td>
+                      <td className="border border-slate-300 px-2 py-2">{result.control_gap}</td>
                       <td className={`border border-slate-300 px-2 py-2 font-medium ${result.is_deficiency ? "text-rose-800" : "text-emerald-800"}`}>{result.is_deficiency ? result.deficiency : "未识别到明确缺陷"}</td>
+                      <td className="border border-slate-300 px-2 py-2">
+                        <div className="space-y-1.5">
+                          {(result.evidence ?? []).map((evidence, index) => (
+                            <EvidencePlayback
+                              key={`${evidence.source_id}-${evidence.start}-${index}`}
+                              evidence={evidence}
+                              audioSources={audioSources}
+                              segments={segments}
+                              speakerNames={speakerNames}
+                            />
+                          ))}
+                          {!result.evidence?.length && <span className="text-slate-400">{result.reference || "无引用"}</span>}
+                        </div>
+                      </td>
                     </tr>
                   )) : (
-                    <tr><td colSpan={3} className="border border-slate-300 px-3 py-4 text-center text-slate-500">尚无已复核的 RCM 分析结果</td></tr>
+                    <tr><td colSpan={8} className="border border-slate-300 px-3 py-4 text-center text-slate-500">尚无已复核的 RCM 分析结果</td></tr>
                   )}
                 </tbody>
               </table>
@@ -139,7 +259,10 @@ export default function StepFourExport({
 
       <div className="flex flex-col-reverse justify-between gap-3 sm:flex-row">
         <button type="button" onClick={onPrevious} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><ArrowLeft size={16} />返回 RCM 诊断</button>
-        <button type="button" onClick={() => window.print()} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><Printer size={15} />打印 / 另存为 PDF</button>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          {!demoMode && <button type="button" onClick={onNewRound} className="inline-flex items-center justify-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-800 hover:bg-blue-100"><RotateCcw size={15} />开始新一轮访谈</button>}
+          <button type="button" onClick={() => window.print()} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><Printer size={15} />打印 / 另存为 PDF</button>
+        </div>
       </div>
     </div>
   );

@@ -10,10 +10,10 @@ import {
 import { useAuditStore } from "../store";
 
 const steps = [
-  { number: 1, title: "文件与 RCM 绑定", detail: "上传访谈材料", Icon: FileAudio2 },
-  { number: 2, title: "转录校对", detail: "确认逐字稿与说话人", Icon: ClipboardCheck },
-  { number: 3, title: "RCM 缺陷诊断", detail: "检查控制风险", Icon: FileSpreadsheet },
-  { number: 4, title: "底稿导出", detail: "预览并导出", Icon: FileText },
+  { number: 1, title: "访谈录音", detail: "上传一段或多段录音", Icon: FileAudio2 },
+  { number: 2, title: "转录校对", detail: "确认逐字稿与来源", Icon: ClipboardCheck },
+  { number: 3, title: "绑定与分析 RCM", detail: "导入矩阵并复核", Icon: FileSpreadsheet },
+  { number: 4, title: "结果与证据", detail: "追溯并导出底稿", Icon: FileText },
 ];
 
 export default function StepHeader({

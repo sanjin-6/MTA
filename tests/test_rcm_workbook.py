@@ -5,7 +5,7 @@ import pytest
 from openpyxl import Workbook, load_workbook
 
 from backend.rcm_workbook import export_workpaper, read_rcm_objectives
-from backend.schemas import RCMRootAnalysis, RCMRowAnalysis
+from backend.schemas import EvidenceReference, RCMRootAnalysis, RCMRowAnalysis
 
 
 def _workbook_bytes() -> bytes:
@@ -193,3 +193,47 @@ def test_export_rejects_duplicate_analysis_identifiers() -> None:
 
     with pytest.raises(ValueError, match="duplicate control objective identifiers"):
         export_workpaper(_workbook_bytes(), duplicate)
+
+
+def test_follow_up_export_appends_analysis_without_replacing_prior_round() -> None:
+    first_export = export_workpaper(_provided_template_bytes(), _analysis_for_objective("1", "第一轮访谈"))
+    second_export = export_workpaper(first_export, _analysis_for_objective("1", "第二轮访谈"))
+    worksheet = load_workbook(BytesIO(second_export))["Sheet"]
+
+    assert "第一轮访谈" in worksheet["G2"].value
+    assert "第二轮访谈" in worksheet["G2"].value
+    assert "【访谈批次 2】" in worksheet["G2"].value
+
+
+def test_export_includes_evidence_recording_and_time_range_in_reference() -> None:
+    analysis = _analysis_for_objective("1", "月度银行对账")
+    analysis.results[0].evidence = [
+        EvidenceReference(
+            source_id="recording-1",
+            source_name="interview.wav",
+            start=12,
+            end=18,
+        )
+    ]
+
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    worksheet = load_workbook(BytesIO(exported))["Sheet"]
+
+    assert worksheet["J2"].value == "interview.wav [recording-1] 12s–18s"
+
+
+def _analysis_for_objective(objective_no: str, text: str) -> RCMRootAnalysis:
+    return RCMRootAnalysis(
+        results=[
+            RCMRowAnalysis(
+                objective_no=objective_no,
+                current_control_activities=text,
+                control_frequency="每月",
+                walkthrough_document=text,
+                control_gap="",
+                deficiency="无",
+                is_deficiency=False,
+                reference="",
+            )
+        ]
+    )

@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type {
+  AudioSource,
   RCMObjective,
   RCMRootAnalysis,
   SpeakerMatch,
@@ -11,7 +12,7 @@ import type {
 interface AuditState {
   currentStep: number;
   demoMode: boolean;
-  audioFile: File | null;
+  audioSources: AudioSource[];
   rcmFile: File | null;
   objectives: RCMObjective[];
   segments: TranscriptSegment[];
@@ -23,7 +24,9 @@ interface AuditState {
   error: string | null;
   setCurrentStep: (step: number) => void;
   setDemoMode: (enabled: boolean) => void;
-  setAudioFile: (file: File | null) => void;
+  setAudioSources: (sources: AudioSource[]) => void;
+  removeAudioSource: (sourceId: string) => void;
+  startNewRound: () => void;
   setRCMFile: (file: File | null) => void;
   setObjectives: (objectives: RCMObjective[]) => void;
   setSegments: (segments: TranscriptSegment[]) => void;
@@ -45,7 +48,7 @@ const invalidatedAnalysis = {
 export const useAuditStore = create<AuditState>()((set) => ({
   currentStep: 1,
   demoMode: false,
-  audioFile: null,
+  audioSources: [],
   rcmFile: null,
   objectives: [],
   segments: [],
@@ -57,10 +60,37 @@ export const useAuditStore = create<AuditState>()((set) => ({
   error: null,
   setCurrentStep: (currentStep) => set({ currentStep }),
   setDemoMode: (demoMode) => set({ demoMode }),
-  setAudioFile: (audioFile) =>
+  setAudioSources: (audioSources) =>
     set({
       demoMode: false,
-      audioFile,
+      audioSources,
+      segments: [],
+      speakerNames: {},
+      speakerMatches: [],
+      job: null,
+      error: null,
+      ...invalidatedAnalysis,
+    }),
+  removeAudioSource: (sourceId) =>
+    set((state) => {
+      const segments = state.segments.filter((segment) => segment.source_id !== sourceId);
+      const speakerIds = new Set(segments.map((segment) => segment.speaker_id));
+      return {
+        audioSources: state.audioSources.filter((source) => source.source_id !== sourceId),
+        segments,
+        speakerNames: Object.fromEntries(
+          Object.entries(state.speakerNames).filter(([speakerId]) => speakerIds.has(speakerId)),
+        ),
+        speakerMatches: state.speakerMatches.filter((match) => speakerIds.has(match.speaker_id)),
+        ...invalidatedAnalysis,
+      };
+    }),
+  startNewRound: () =>
+    set({
+      demoMode: false,
+      audioSources: [],
+      rcmFile: null,
+      objectives: [],
       segments: [],
       speakerNames: {},
       speakerMatches: [],
@@ -78,16 +108,21 @@ export const useAuditStore = create<AuditState>()((set) => ({
     }),
   setObjectives: (objectives) => set({ objectives, ...invalidatedAnalysis }),
   setSegments: (segments) =>
-    set((state) => ({
-      segments,
-      speakerNames: Object.fromEntries(
-        [...new Set(segments.map((segment) => segment.speaker_id))].map((speakerId) => [
-          speakerId,
-          state.speakerNames[speakerId] ?? speakerId,
-        ]),
-      ),
-      ...(state.demoMode ? {} : invalidatedAnalysis),
-    })),
+    set((state) => {
+      const labels = new Map(
+        segments.map((segment) => [segment.speaker_id, segment.speaker_label ?? segment.speaker_id]),
+      );
+      return {
+        segments,
+        speakerNames: Object.fromEntries(
+          [...new Set(segments.map((segment) => segment.speaker_id))].map((speakerId) => [
+            speakerId,
+            state.speakerNames[speakerId] ?? labels.get(speakerId) ?? speakerId,
+          ]),
+        ),
+        ...(state.demoMode ? {} : invalidatedAnalysis),
+      };
+    }),
   setSpeakerName: (speakerId, name) =>
     set((state) => ({
       speakerNames: { ...state.speakerNames, [speakerId]: name },

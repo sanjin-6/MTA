@@ -16,14 +16,66 @@ export function formatTimestamp(seconds: number): string {
 export function buildTranscript(
   segments: TranscriptSegment[],
   speakerNames: Record<string, string>,
+  includeSourceMetadata = false,
 ): string {
   return segments
     .filter((segment) => segment.text.trim().length > 0)
     .map((segment) => {
-      const speaker = speakerNames[segment.speaker_id]?.trim() || segment.speaker_id;
-      return `[${formatTimestamp(segment.start)}-${formatTimestamp(segment.end)}] ${speaker}: ${segment.text.trim()}`;
+      const speaker =
+        speakerNames[segment.speaker_id]?.trim() ||
+        segment.speaker_label ||
+        segment.speaker_id;
+      const sourceName = (segment.source_name ?? "unknown").replace(/[\r\n\];]/g, "_");
+      const source = includeSourceMetadata && segment.source_id
+        ? `[source_id=${segment.source_id}; file=${sourceName}] `
+        : "";
+      return `${source}[${formatTimestamp(segment.start)}-${formatTimestamp(segment.end)}] ${speaker}: ${segment.text.trim()}`;
     })
     .join("\n");
+}
+
+export function evidenceContext(
+  segments: TranscriptSegment[],
+  sourceId: string,
+  start: number,
+  end: number,
+): { start: number; end: number; dialogue: TranscriptSegment[] } | null {
+  const sourceSegments = segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => segment.source_id === sourceId)
+    .sort((left, right) => left.segment.start - right.segment.start);
+  if (!sourceSegments.length) return null;
+
+  const turns: Array<{ start: number; end: number; segments: TranscriptSegment[] }> = [];
+  for (const { segment } of sourceSegments) {
+    const currentTurn = turns.at(-1);
+    if (currentTurn?.segments[0].speaker_id === segment.speaker_id) {
+      currentTurn.end = segment.end;
+      currentTurn.segments.push(segment);
+    } else {
+      turns.push({ start: segment.start, end: segment.end, segments: [segment] });
+    }
+  }
+
+  const firstEvidenceTurn = turns.findIndex(
+    (turn) => turn.end >= start && turn.start <= end,
+  );
+  if (firstEvidenceTurn < 0) return null;
+  const lastEvidenceTurn = turns.reduce(
+    (last, turn, index) => turn.end >= start && turn.start <= end ? index : last,
+    firstEvidenceTurn,
+  );
+  const firstContextTurn = Math.max(0, firstEvidenceTurn - 2);
+  const lastContextTurn = Math.min(turns.length - 1, lastEvidenceTurn + 2);
+  const dialogue = turns
+    .slice(firstContextTurn, lastContextTurn + 1)
+    .flatMap((turn) => turn.segments);
+
+  return {
+    start: turns[firstContextTurn].start,
+    end: turns[lastContextTurn].end,
+    dialogue,
+  };
 }
 
 export function allFindingsConfirmed(
