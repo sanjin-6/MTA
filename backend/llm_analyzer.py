@@ -286,12 +286,21 @@ def _analyze_rcm_batch(
         if progress_callback:
             progress_callback(35, "模型正在分析访谈并匹配 RCM 控制目标")
         if provider == "qwen":
-            response = client.chat.completions.create(
+            response_stream = client.chat.completions.create(
                 model=model,
                 messages=messages,
                 response_format={"type": "json_object"},
+                stream=True,
             )
-            content = response.choices[0].message.content
+            content_parts: list[str] = []
+            with response_stream as stream:
+                for chunk in stream:
+                    if not chunk.choices:
+                        continue
+                    content = chunk.choices[0].delta.content
+                    if content:
+                        content_parts.append(content)
+            content = "".join(content_parts)
             if not content:
                 raise LLMAnalysisError("The Qwen model did not return a JSON analysis.")
             if progress_callback:

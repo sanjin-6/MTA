@@ -33,6 +33,27 @@ def _result(objective_no: str) -> RCMRowAnalysis:
     )
 
 
+class _FakeCompletionStream:
+    def __init__(self, content: str) -> None:
+        self._chunks = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(delta=SimpleNamespace(content=content[index : index + 12]))
+                ]
+            )
+            for index in range(0, len(content), 12)
+        ]
+
+    def __enter__(self) -> "_FakeCompletionStream":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def __iter__(self):
+        return iter(self._chunks)
+
+
 def test_requires_exactly_one_analysis_for_each_objective() -> None:
     objectives = [
         RCMObjective(
@@ -248,9 +269,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
 
     def create_completion(**kwargs: object) -> object:
         captured.update(kwargs)
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=response_body))]
-        )
+        return _FakeCompletionStream(response_body)
 
     def fake_openai(**kwargs: str) -> object:
         captured["client"] = kwargs
@@ -287,6 +306,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert [percent for percent, _ in progress] == [10, 20, 35, 85]
     assert captured["model"] == "qwen3.5-plus"
     assert captured["response_format"] == {"type": "json_object"}
+    assert captured["stream"] is True
     assert "JSON" in captured["messages"][1]["content"]
     assert '"results"' in captured["messages"][1]["content"]
     assert '"current_control_activities"' in captured["messages"][1]["content"]
@@ -454,9 +474,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
     def create_completion(**kwargs: object) -> object:
         calls.append(kwargs["messages"][1]["content"])
         response_body = responses[len(calls) - 1].model_dump_json()
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=response_body))]
-        )
+        return _FakeCompletionStream(response_body)
 
     monkeypatch.setattr(
         llm_analyzer,
@@ -533,9 +551,7 @@ def test_many_objectives_are_split_into_batches(
         response_body = RCMRootAnalysis(
             results=[_result(identifier) for identifier in identifiers]
         ).model_dump_json()
-        return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=response_body))]
-        )
+        return _FakeCompletionStream(response_body)
 
     monkeypatch.setattr(
         llm_analyzer,
@@ -566,9 +582,7 @@ def test_qwen_rejects_invalid_json_analysis(
         lambda **kwargs: SimpleNamespace(
             chat=SimpleNamespace(
                 completions=SimpleNamespace(
-                    create=lambda **kwargs: SimpleNamespace(
-                        choices=[SimpleNamespace(message=SimpleNamespace(content='{"bad":true}'))]
-                    )
+                    create=lambda **kwargs: _FakeCompletionStream('{"bad":true}')
                 )
             )
         ),
