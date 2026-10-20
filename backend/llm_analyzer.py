@@ -2,8 +2,10 @@ import json
 import logging
 import os
 import re
+import threading
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from openai import APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
@@ -25,6 +27,7 @@ LLM_ANALYSIS_TIMEOUT_SECONDS = 180
 TRANSCRIPT_CHUNK_MAX_CHARS = 3000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
 OBJECTIVES_PER_ANALYSIS_REQUEST = 2
+RCM_ANALYSIS_CONCURRENCY = 4
 
 
 class LLMConfigurationError(RuntimeError):
@@ -451,6 +454,126 @@ def _merge_analysis_rows(
     )
 
 
+def _analysis_concurrency() -> int:
+    raw = os.getenv("RCM_ANALYSIS_CONCURRENCY", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    return RCM_ANALYSIS_CONCURRENCY
+
+
+def _run_analysis_request(
+    transcript_index: int,
+    objective_index: int,
+    transcript_chunk: str,
+    objective_batch: list[RCMObjective],
+    transcript_chunk_count: int,
+    objective_batch_count: int,
+    progress_callback: Callable[[int, str], None] | None,
+) -> RCMRootAnalysis:
+    try:
+        return _analyze_rcm_batch(objective_batch, transcript_chunk, progress_callback)
+    except LLMAnalysisError as exc:
+        raise LLMAnalysisError(
+            f"第 {transcript_index + 1}/{transcript_chunk_count} 个访谈片段、"
+            f"第 {objective_index + 1}/{objective_batch_count} 批控制目标分析失败：{exc}"
+        ) from exc
+
+
+def _run_analysis_requests_concurrently(
+    requests: list[tuple[int, int, str, list[RCMObjective]]],
+    transcript_chunks: list[str],
+    objective_batches: list[list[RCMObjective]],
+    partial_rows: dict[str, list[RCMRowAnalysis]],
+    progress_callback: Callable[[int, str], None] | None,
+) -> None:
+    total_requests = len(requests)
+    transcript_chunk_count = len(transcript_chunks)
+    objective_batch_count = len(objective_batches)
+    concurrency = min(_analysis_concurrency(), total_requests)
+
+    completed_count = 0
+    state_lock = threading.Lock()
+    max_overall_progress = 0
+
+    def publish_progress(overall_progress: int, message: str) -> None:
+        nonlocal max_overall_progress
+        if progress_callback is None:
+            return
+        with state_lock:
+            if overall_progress <= max_overall_progress:
+                return
+            max_overall_progress = overall_progress
+        progress_callback(overall_progress, message)
+
+    def report_batch_progress(
+        transcript_index: int,
+        objective_index: int,
+        progress: int,
+        message: str,
+    ) -> None:
+        with state_lock:
+            done = completed_count
+        overall_progress = min(
+            99,
+            int(((done + progress / 100.0) / total_requests) * 100),
+        )
+        publish_progress(
+            overall_progress,
+            f"访谈片段 {transcript_index + 1}/{transcript_chunk_count}，"
+            f"控制目标批次 {objective_index + 1}/{objective_batch_count}：{message}",
+        )
+
+    def run_request(
+        request: tuple[int, int, str, list[RCMObjective]],
+    ) -> tuple[int, int, RCMRootAnalysis]:
+        transcript_index, objective_index, transcript_chunk, objective_batch = request
+        logger.info(
+            "Starting RCM analysis batch: transcript chunk %d/%d, objective batch %d/%d, "
+            "%d transcript characters, %d objectives.",
+            transcript_index + 1,
+            transcript_chunk_count,
+            objective_index + 1,
+            objective_batch_count,
+            len(transcript_chunk),
+            len(objective_batch),
+        )
+        partial_analysis = _run_analysis_request(
+            transcript_index,
+            objective_index,
+            transcript_chunk,
+            objective_batch,
+            transcript_chunk_count,
+            objective_batch_count,
+            lambda progress, message: report_batch_progress(
+                transcript_index, objective_index, progress, message
+            ),
+        )
+        return transcript_index, objective_index, partial_analysis
+
+    collected: list[tuple[int, int, RCMRootAnalysis]] = []
+    executor = ThreadPoolExecutor(max_workers=concurrency)
+    futures = [executor.submit(run_request, request) for request in requests]
+    try:
+        for future in as_completed(futures):
+            transcript_index, objective_index, partial_analysis = future.result()
+            with state_lock:
+                completed_count += 1
+            publish_progress(
+                min(99, int((completed_count / total_requests) * 100)),
+                f"已完成 {completed_count}/{total_requests} 个分析任务",
+            )
+            collected.append((transcript_index, objective_index, partial_analysis))
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    # Merge in the original deterministic order (transcript chunk, then objective
+    # batch) so concurrent completion order cannot change the reported text.
+    collected.sort(key=lambda item: (item[0], item[1]))
+    for _, _, partial_analysis in collected:
+        for result in partial_analysis.results:
+            partial_rows[result.objective_no].append(result)
+
+
 def analyze_rcm(
     objectives: list[RCMObjective],
     transcript: str,
@@ -475,52 +598,33 @@ def analyze_rcm(
     }
     total_requests = len(requests)
 
-    for request_index, (
-        transcript_index,
-        objective_index,
-        transcript_chunk,
-        objective_batch,
-    ) in enumerate(requests):
+    if total_requests == 1:
+        transcript_index, objective_index, transcript_chunk, objective_batch = requests[0]
         logger.info(
-            "Starting RCM analysis batch %d/%d: transcript chunk %d/%d, "
+            "Starting RCM analysis batch 1/1: transcript chunk 1/1, "
             "%d transcript characters, %d objectives.",
-            request_index + 1,
-            total_requests,
-            transcript_index + 1,
-            len(transcript_chunks),
             len(transcript_chunk),
             len(objective_batch),
         )
-
-        def report_batch_progress(progress: int, message: str) -> None:
-            if progress_callback is None:
-                return
-            if total_requests == 1:
-                progress_callback(progress, message)
-                return
-            overall_progress = min(
-                99,
-                int(((request_index + progress / 100) / total_requests) * 100),
-            )
-            progress_callback(
-                overall_progress,
-                f"访谈片段 {transcript_index + 1}/{len(transcript_chunks)}，"
-                f"控制目标批次 {objective_index + 1}/{len(objective_batches)}：{message}",
-            )
-
-        try:
-            partial_analysis = _analyze_rcm_batch(
-                objective_batch,
-                transcript_chunk,
-                report_batch_progress,
-            )
-        except LLMAnalysisError as exc:
-            raise LLMAnalysisError(
-                f"第 {transcript_index + 1}/{len(transcript_chunks)} 个访谈片段、"
-                f"第 {objective_index + 1}/{len(objective_batches)} 批控制目标分析失败：{exc}"
-            ) from exc
+        partial_analysis = _run_analysis_request(
+            transcript_index,
+            objective_index,
+            transcript_chunk,
+            objective_batch,
+            len(transcript_chunks),
+            len(objective_batches),
+            progress_callback,
+        )
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
+    else:
+        _run_analysis_requests_concurrently(
+            requests,
+            transcript_chunks,
+            objective_batches,
+            partial_rows,
+            progress_callback,
+        )
 
     merged = RCMRootAnalysis(
         results=[

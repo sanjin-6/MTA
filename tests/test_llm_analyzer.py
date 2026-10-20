@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -472,9 +473,10 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
     ]
 
     def create_completion(**kwargs: object) -> object:
-        calls.append(kwargs["messages"][1]["content"])
-        response_body = responses[len(calls) - 1].model_dump_json()
-        return _FakeCompletionStream(response_body)
+        content = kwargs["messages"][1]["content"]
+        calls.append(content)
+        response = responses[0] if "s1" in content else responses[1]
+        return _FakeCompletionStream(response.model_dump_json())
 
     monkeypatch.setattr(
         llm_analyzer,
@@ -489,8 +491,10 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
     analysis = analyze_rcm([objective], transcript)
 
     assert len(calls) == 2
-    assert "s1" in calls[0] and "s2" not in calls[0]
-    assert "s2" in calls[1] and "s1" not in calls[1]
+    assert {(("s1" in call), ("s2" in call)) for call in calls} == {
+        (True, False),
+        (False, True),
+    }
     assert analysis.results[0].current_control_activities == (
         "第一段描述的审批流程\n第二段描述的审批流程"
     )
@@ -565,10 +569,75 @@ def test_many_objectives_are_split_into_batches(
 
     analysis = analyze_rcm(objectives, "一段短访谈")
 
-    assert request_batches == [["0", "1"], ["2", "3"], ["4"]]
+    assert sorted(request_batches) == [["0", "1"], ["2", "3"], ["4"]]
     assert [result.objective_no for result in analysis.results] == [
         objective.objective_no for objective in objectives
     ]
+
+
+def test_rcm_batches_run_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.delenv("RCM_ANALYSIS_CONCURRENCY", raising=False)
+    monkeypatch.setattr(llm_analyzer, "RCM_ANALYSIS_CONCURRENCY", 2)
+    objectives = [
+        RCMObjective(
+            objective_no=str(index),
+            control_objective=f"目标 {index}",
+            key_procedure="",
+            worksheet_row=index + 1,
+        )
+        for index in range(4)
+    ]
+    barrier = threading.Barrier(2)
+
+    def create_completion(**kwargs: object) -> object:
+        content = kwargs["messages"][1]["content"]
+        identifiers = [
+            objective.objective_no
+            for objective in objectives
+            if f'"objective_no": "{objective.objective_no}"' in content
+        ]
+        try:
+            barrier.wait(timeout=5)
+        except threading.BrokenBarrierError as exc:
+            raise AssertionError("RCM analysis batches did not run concurrently") from exc
+        response_body = RCMRootAnalysis(
+            results=[_result(identifier) for identifier in identifiers]
+        ).model_dump_json()
+        return _FakeCompletionStream(response_body)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm(objectives, "一段短访谈")
+
+    assert [result.objective_no for result in analysis.results] == [
+        objective.objective_no for objective in objectives
+    ]
+
+
+def test_analysis_concurrency_reads_env_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RCM_ANALYSIS_CONCURRENCY", raising=False)
+    assert llm_analyzer._analysis_concurrency() == llm_analyzer.RCM_ANALYSIS_CONCURRENCY
+
+    monkeypatch.setenv("RCM_ANALYSIS_CONCURRENCY", "7")
+    assert llm_analyzer._analysis_concurrency() == 7
+
+    monkeypatch.setenv("RCM_ANALYSIS_CONCURRENCY", "0")
+    assert llm_analyzer._analysis_concurrency() == llm_analyzer.RCM_ANALYSIS_CONCURRENCY
+
+    monkeypatch.setenv("RCM_ANALYSIS_CONCURRENCY", "abc")
+    assert llm_analyzer._analysis_concurrency() == llm_analyzer.RCM_ANALYSIS_CONCURRENCY
 
 
 def test_qwen_rejects_invalid_json_analysis(
