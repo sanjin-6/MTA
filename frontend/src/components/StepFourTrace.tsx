@@ -18,6 +18,12 @@ import type {
 } from "../types";
 import { clampPlaybackTime, evidenceContext, formatTimestamp } from "../workflow";
 
+function changeTypeClass(changeType: string | undefined): string {
+  if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
+  if (changeType === "状态修正") return "text-amber-700 bg-amber-50 border-amber-200";
+  return "text-slate-600 bg-slate-50 border-slate-200";
+}
+
 function EvidenceContextCard({
   evidence,
   audioSources,
@@ -75,6 +81,12 @@ function EvidenceContextCard({
             证据时间 {formatTimestamp(evidence.start)}–{formatTimestamp(evidence.end)}
             {context && ` · 对话上下文 ${formatTimestamp(context.start)}–${formatTimestamp(context.end)}`}
           </p>
+          {(evidence.speaker || evidence.quote) && (
+            <p className="mt-1 text-[11px] leading-4 text-slate-600">
+              {evidence.speaker && <strong className="font-semibold text-slate-700">{evidence.speaker}：</strong>}
+              {evidence.quote || ""}
+            </p>
+          )}
         </div>
         {source && context ? (
           <button
@@ -302,6 +314,20 @@ export default function StepFourTrace({
                 </div>
                 <h2 className="mt-2 text-sm font-bold leading-6 text-slate-900">{objective?.control_objective || `RCM 控制目标 ${result.objective_no}`}</h2>
                 {objective?.key_procedure && <p className="mt-1 text-xs text-slate-500">关键程序：{objective.key_procedure}</p>}
+                {(result.historical_status || result.updated_status || result.change_type) && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                    {result.change_type && (
+                      <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-bold ${changeTypeClass(result.change_type)}`}>{result.change_type}</span>
+                    )}
+                    {(result.historical_status || result.updated_status) && (
+                      <span className="text-slate-600">
+                        {result.historical_status ? `历史状态：${result.historical_status}` : ""}
+                        {result.historical_status && result.updated_status ? " → " : ""}
+                        {result.updated_status ? `更新后：${result.updated_status}` : ""}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
               <button
                 type="button"

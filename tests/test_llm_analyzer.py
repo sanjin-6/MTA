@@ -9,7 +9,9 @@ from backend import llm_analyzer
 from backend.llm_analyzer import (
     LLMAnalysisError,
     LLMConfigurationError,
+    _build_analysis_prompt,
     _client_settings,
+    _merge_change_type,
     _validate_analysis,
     analyze_rcm,
 )
@@ -807,3 +809,54 @@ def test_rejects_unknown_provider(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(LLMConfigurationError, match="AUDIT_LLM_PROVIDER"):
         _client_settings()
+
+
+def _objective(identifier: str) -> RCMObjective:
+    return RCMObjective(
+        objective_no=identifier,
+        control_objective=f"控制目标 {identifier}",
+        key_procedure="",
+        worksheet_row=2,
+    )
+
+
+def test_build_analysis_prompt_uses_first_pass_mode_without_history() -> None:
+    prompt = _build_analysis_prompt([_objective("1")], "访谈逐字稿", None)
+
+    assert "常规首次归类" in prompt
+    assert "<rcm_objectives>" in prompt
+    assert "<interview_transcript>" in prompt
+    assert "<historical_rcm>" not in prompt
+
+
+def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript() -> None:
+    prompt = _build_analysis_prompt(
+        [_objective("1")],
+        "访谈逐字稿",
+        '{"tables":[{"sheet":"RCM","rows":[]}]}',
+    )
+
+    assert "增量更新与重新归类" in prompt
+    assert "绝对禁止全量覆盖" in prompt
+    assert "<historical_rcm>" in prompt
+    assert "<interview_transcript>" in prompt
+
+
+def test_build_analysis_prompt_uses_review_mode_with_history_only() -> None:
+    prompt = _build_analysis_prompt(
+        [_objective("1")],
+        "",
+        '{"tables":[{"sheet":"RCM","rows":[]}]}',
+    )
+
+    assert "历史底稿复核" in prompt
+    assert "evidence 一律使用空数组" in prompt
+    assert "<historical_rcm>" in prompt
+
+
+def test_merge_change_type_prefers_new_deficiency() -> None:
+    assert _merge_change_type(["无变动", "状态修正", "新增缺陷"]) == "新增缺陷"
+    assert _merge_change_type(["无变动", "状态修正"]) == "状态修正"
+    assert _merge_change_type(["无变动", ""]) == "无变动"
+    assert _merge_change_type(["", ""]) == ""
+

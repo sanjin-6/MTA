@@ -41,6 +41,7 @@ export default function App() {
     demoMode,
     audioSources,
     rcmFile,
+    historicalRcmFile,
     objectives,
     segments,
     speakerNames,
@@ -54,6 +55,7 @@ export default function App() {
     removeAudioSource,
     startNewRound,
     setRCMFile,
+    setHistoricalRcmFile,
     setObjectives,
     setSegments,
     setSpeakerName,
@@ -187,6 +189,25 @@ export default function App() {
     setRCMFile(file);
   };
 
+  const onHistoricalRcmFile = (file: File | null) => {
+    if (file === null) {
+      setHistoricalRcmFile(null);
+      setError(null);
+      return;
+    }
+    if (file.size > RCM_LIMIT) {
+      setError("历史 RCM 底稿不能超过 50 MB。");
+      return;
+    }
+    if (!/\.(xlsx|csv)$/i.test(file.name)) {
+      setError("历史 RCM 底稿仅支持 .xlsx 或 .csv 文件。");
+      return;
+    }
+    setError(null);
+    setCorrectionNotice("");
+    setHistoricalRcmFile(file);
+  };
+
   const readRCM = async () => {
     if (!rcmFile) return;
     setLoadingRCM(true);
@@ -267,23 +288,22 @@ export default function App() {
 
   const analyze = async () => {
     if (demoMode) return;
-    if (!rcmFile || !objectives.length) {
-      setError("请先上传并读取 RCM 工作簿。");
+    const hasTranscript = segments.some((segment) => segment.text.trim().length > 0);
+    if (!objectives.length && !historicalRcmFile) {
+      setError("请先上传并读取 RCM 工作簿，或上传历史 RCM 底稿表格。");
       setCurrentStep(3);
       return;
     }
-    if (!segments.length) {
-      setError("尚无可分析的逐字稿，请先完成音频转录。");
+    if (!historicalRcmFile && !hasTranscript) {
+      setError("尚无可分析的逐字稿，请先完成音频转录，或上传历史 RCM 底稿表格。");
       setCurrentStep(2);
       return;
     }
-    const transcript = buildTranscript(segments, speakerNames, true);
-    if (!transcript) {
-      setError("逐字稿为空，请先校对识别文本。");
-      return;
-    }
+    const transcript = hasTranscript ? buildTranscript(segments, speakerNames, true) : "";
     const authorized = window.confirm(
-      "RCM 分析会将校对后的逐字稿文本发送给已配置的 LLM 服务，不会发送原始录音或工作簿。注意：转录阶段的完整音频已发送至讯飞 LFASR 公有云。请确认你已获准将这些内容用于云端处理。",
+      historicalRcmFile
+        ? "RCM 分析会将校对后的逐字稿文本（如有）与历史 RCM 底稿的结构化数据发送给已配置的 LLM 服务，不会发送原始录音或工作簿原文件。请确认你已获准将这些内容用于云端处理。"
+        : "RCM 分析会将校对后的逐字稿文本发送给已配置的 LLM 服务，不会发送原始录音或工作簿。注意：转录阶段的完整音频已发送至讯飞 LFASR 公有云。请确认你已获准将这些内容用于云端处理。",
     );
     if (!authorized) return;
     setAnalyzing(true);
@@ -299,7 +319,9 @@ export default function App() {
     setError(null);
     setExportNotice("");
     try {
-      setAnalysis(await analyzeRCMWithProgress(rcmFile, transcript, setAnalysisJob));
+      setAnalysis(
+        await analyzeRCMWithProgress(rcmFile, transcript, setAnalysisJob, historicalRcmFile),
+      );
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -455,6 +477,7 @@ export default function App() {
         {currentStep === 3 && (
           <StepThreeRcm
             rcmFile={rcmFile}
+            historicalRcmFile={historicalRcmFile}
             objectives={objectives}
             analysis={analysis}
             demoMode={demoMode}
@@ -464,6 +487,7 @@ export default function App() {
             exporting={exporting}
             loadingRCM={loadingRCM}
             onRCMFile={onRCMFile}
+            onHistoricalRcmFile={onHistoricalRcmFile}
             onReadRCM={() => void readRCM()}
             onAnalyze={() => void analyze()}
             onPrevious={() => setCurrentStep(2)}

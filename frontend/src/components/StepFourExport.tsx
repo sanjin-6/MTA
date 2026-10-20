@@ -9,6 +9,16 @@ import {
 
 import type { RCMObjective, RCMRootAnalysis } from "../types";
 
+function changeTypeClass(changeType: string | undefined): string {
+  if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
+  if (changeType === "状态修正") return "text-amber-700 bg-amber-50 border-amber-200";
+  return "text-slate-600 bg-slate-50 border-slate-200";
+}
+
+function changeTypeLabel(changeType: string | undefined): string {
+  return changeType || "—";
+}
+
 export default function StepFourExport({
   objectives,
   analysis,
@@ -74,6 +84,9 @@ export default function StepFourExport({
               <tr className="bg-slate-100 text-slate-700">
                 <th className="border-b border-slate-200 px-3 py-3">目标编号</th>
                 <th className="border-b border-slate-200 px-3 py-3">控制目标</th>
+                <th className="border-b border-slate-200 px-3 py-3">历史状态</th>
+                <th className="border-b border-slate-200 px-3 py-3">更新后状态</th>
+                <th className="border-b border-slate-200 px-3 py-3">变更类型</th>
                 <th className="border-b border-slate-200 px-3 py-3">实际控制活动</th>
                 <th className="border-b border-slate-200 px-3 py-3">控制频率</th>
                 <th className="border-b border-slate-200 px-3 py-3">走访记录</th>
@@ -87,6 +100,11 @@ export default function StepFourExport({
                 <tr key={result.objective_no} className="align-top odd:bg-white even:bg-slate-50/70">
                   <td className="border-b border-slate-100 px-3 py-3 font-bold text-blue-800">{result.objective_no}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3">{result.historical_status || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3 font-medium">{result.updated_status || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3">
+                    <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold ${changeTypeClass(result.change_type)}`}>{changeTypeLabel(result.change_type)}</span>
+                  </td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.current_control_activities || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_frequency || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.walkthrough_document || "—"}</td>
@@ -97,13 +115,15 @@ export default function StepFourExport({
                       ? result.evidence.map((evidence, index) => (
                           <span key={`${evidence.source_id}-${evidence.start}-${index}`} className="mb-1 block break-all text-slate-600">
                             {evidence.source_name || evidence.source_id} · {Math.floor(evidence.start)}s–{Math.floor(evidence.end)}s
+                            {evidence.speaker ? ` · ${evidence.speaker}` : ""}
+                            {evidence.quote ? ` · “${evidence.quote}”` : ""}
                           </span>
                         ))
                       : result.reference || "—"}
                   </td>
                 </tr>
               )) : (
-                <tr><td colSpan={8} className="px-4 py-12 text-center text-sm text-slate-500">当前没有保留的归类结论。可导出原工作簿，保留其中已有内容。</td></tr>
+                <tr><td colSpan={11} className="px-4 py-12 text-center text-sm text-slate-500">当前没有保留的归类结论。可导出原工作簿，保留其中已有内容。</td></tr>
               )}
             </tbody>
           </table>

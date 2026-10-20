@@ -42,6 +42,10 @@ export interface VoiceprintProfile {
 
 export interface RCMRowAnalysis {
   objective_no: string;
+  rcm_id?: string;
+  historical_status?: string;
+  updated_status?: string;
+  change_type?: string;
   current_control_activities: string;
   control_frequency: string;
   walkthrough_document: string;
@@ -57,6 +61,8 @@ export interface EvidenceReference {
   source_name?: string;
   start: number;
   end: number;
+  speaker?: string;
+  quote?: string;
 }
 
 export interface RCMRootAnalysis {

@@ -14,6 +14,7 @@ interface AuditState {
   demoMode: boolean;
   audioSources: AudioSource[];
   rcmFile: File | null;
+  historicalRcmFile: File | null;
   objectives: RCMObjective[];
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
@@ -27,6 +28,7 @@ interface AuditState {
   removeAudioSource: (sourceId: string) => void;
   startNewRound: () => void;
   setRCMFile: (file: File | null) => void;
+  setHistoricalRcmFile: (file: File | null) => void;
   setObjectives: (objectives: RCMObjective[]) => void;
   setSegments: (segments: TranscriptSegment[]) => void;
   setSpeakerName: (speakerId: string, name: string) => void;
@@ -48,6 +50,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
   demoMode: false,
   audioSources: [],
   rcmFile: null,
+  historicalRcmFile: null,
   objectives: [],
   segments: [],
   speakerNames: {},
@@ -87,6 +90,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
       demoMode: false,
       audioSources: [],
       rcmFile: null,
+      historicalRcmFile: null,
       objectives: [],
       segments: [],
       speakerNames: {},
@@ -100,6 +104,13 @@ export const useAuditStore = create<AuditState>()((set) => ({
       demoMode: false,
       rcmFile,
       objectives: [],
+      error: null,
+      ...invalidatedAnalysis,
+    }),
+  setHistoricalRcmFile: (historicalRcmFile) =>
+    set({
+      demoMode: false,
+      historicalRcmFile,
       error: null,
       ...invalidatedAnalysis,
     }),

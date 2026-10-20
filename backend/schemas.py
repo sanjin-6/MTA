@@ -34,6 +34,8 @@ class EvidenceReference(BaseModel):
     source_name: str = ""
     start: float = Field(ge=0)
     end: float = Field(gt=0)
+    speaker: str = ""
+    quote: str = ""
 
     @model_validator(mode="after")
     def end_follows_start(self) -> "EvidenceReference":
@@ -44,6 +46,10 @@ class EvidenceReference(BaseModel):
 
 class RCMRowAnalysis(BaseModel):
     objective_no: str = Field(description="Exact objective identifier from the RCM")
+    rcm_id: str = Field(default="", description="Control point number from the RCM")
+    historical_status: str = Field(default="", description="Status recorded in the historical workpaper")
+    updated_status: str = Field(default="", description="Status after incremental update or review")
+    change_type: str = Field(default="", description="无变动 / 状态修正 / 新增缺陷")
     current_control_activities: str = Field(description="Control activities actually described in the interview")
     control_frequency: str = Field(description="Frequency of the control activities, or '未提及'")
     walkthrough_document: str = Field(description="Walkthrough summary grounded in interview evidence")
@@ -52,6 +58,12 @@ class RCMRowAnalysis(BaseModel):
     is_deficiency: bool
     reference: str = Field(description="Transcript timestamps supporting the conclusion, or '无'")
     evidence: list[EvidenceReference] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def fill_rcm_id(self) -> "RCMRowAnalysis":
+        if not self.rcm_id:
+            self.rcm_id = self.objective_no
+        return self
 
 
 class RCMRootAnalysis(BaseModel):

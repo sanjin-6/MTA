@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Circle,
   FileSpreadsheet,
+  History,
   LoaderCircle,
   RefreshCw,
   ShieldAlert,
@@ -15,6 +16,7 @@ import type { RCMAnalysisJob, RCMObjective, RCMRootAnalysis } from "../types";
 
 export default function StepThreeRcm({
   rcmFile,
+  historicalRcmFile,
   objectives,
   analysis,
   demoMode,
@@ -24,12 +26,14 @@ export default function StepThreeRcm({
   exporting,
   loadingRCM,
   onRCMFile,
+  onHistoricalRcmFile,
   onReadRCM,
   onAnalyze,
   onPrevious,
   onNext,
 }: {
   rcmFile: File | null;
+  historicalRcmFile: File | null;
   objectives: RCMObjective[];
   analysis: RCMRootAnalysis | null;
   demoMode: boolean;
@@ -39,6 +43,7 @@ export default function StepThreeRcm({
   exporting: boolean;
   loadingRCM: boolean;
   onRCMFile: (file: File) => void;
+  onHistoricalRcmFile: (file: File | null) => void;
   onReadRCM: () => void;
   onAnalyze: () => void;
   onPrevious: () => void;
@@ -53,12 +58,12 @@ export default function StepThreeRcm({
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 03 · RCM ANALYSIS</p>
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">绑定并诊断 RCM</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">上传控制矩阵并启动自动归类。完成后可在独立溯源页检查对话上下文、试听来源录音，并删除不需要的结论。</p>
+          <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">上传控制矩阵并启动自动归类。可仅上传新音频、同时上传历史底稿执行增量更新，或仅上传历史底稿进行复核。完成后可在独立溯源页检查对话上下文与证据。</p>
         </div>
         <button
           type="button"
           onClick={onAnalyze}
-          disabled={demoMode || analyzing || exporting || !objectives.length}
+          disabled={demoMode || analyzing || exporting || (!objectives.length && !historicalRcmFile)}
           className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {analyzing ? <LoaderCircle className="animate-spin" size={16} /> : analysis ? <RefreshCw size={15} /> : <Sparkles size={16} />}
@@ -135,6 +140,38 @@ export default function StepThreeRcm({
         )}
       </section>
 
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
+        <label className="flex flex-col gap-2">
+          <span className="flex items-center gap-2 text-sm font-bold text-slate-900"><History size={18} className="text-violet-700" />【可选】历史已归类好的 RCM 底稿表格</span>
+          <input
+            type="file"
+            accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
+            disabled={analyzing || exporting}
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0] ?? null;
+              onHistoricalRcmFile(file);
+              event.currentTarget.value = "";
+            }}
+            className="mt-1 block w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-violet-100 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-violet-800"
+          />
+          <span className="break-all text-xs text-slate-500">
+            {historicalRcmFile
+              ? `已选择：${historicalRcmFile.name}`
+              : "支持 .xlsx / .csv。上传后，若同时提供新访谈逐字稿将执行增量更新与重新归类；若未提供逐字稿将执行历史底稿复核。"}
+          </span>
+          {historicalRcmFile && (
+            <button
+              type="button"
+              onClick={() => onHistoricalRcmFile(null)}
+              disabled={analyzing || exporting}
+              className="self-start text-xs font-semibold text-rose-600 hover:underline disabled:opacity-50"
+            >
+              移除历史底稿
+            </button>
+          )}
+        </label>
+      </section>
+
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
         <div className="flex items-center justify-between gap-3">
           <div>
@@ -167,7 +204,11 @@ export default function StepThreeRcm({
             </table>
           </div>
         ) : (
-          <p className="mt-4 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">尚未绑定 RCM 控制目标，请先上传并读取工作簿。</p>
+          <p className="mt-4 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            {historicalRcmFile
+              ? "尚未读取控制目标。将基于上传的历史底稿进行复核，控制目标由后端解析。"
+              : "尚未绑定 RCM 控制目标，请先上传并读取工作簿。"}
+          </p>
         )}
         {analysis && (
           <div className="mt-4 flex flex-wrap gap-5 border-t border-slate-100 pt-4 text-sm">

@@ -182,8 +182,9 @@ def test_transcription_job_rejects_unknown_id() -> None:
 def test_rcm_analysis_job_publishes_sse_progress_and_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_analyze(objectives, transcript, progress_callback=None):
+    def fake_analyze(objectives, transcript, progress_callback=None, historical_rcm=None):
         assert transcript == "访谈逐字稿"
+        assert historical_rcm is None
         assert progress_callback is not None
         progress_callback(35, "模型正在分析")
         return RCMRootAnalysis(results=[
@@ -272,6 +273,126 @@ def test_rcm_analysis_job_exposes_failure_and_unknown_id(
     assert asyncio.run(_request("GET", "/jobs/rcm-analysis/missing")).status_code == 404
     assert asyncio.run(_request("GET", "/jobs/rcm-analysis/missing/events")).status_code == 404
     main._rcm_analysis_jobs.clear()
+
+
+def test_rcm_analysis_job_accepts_historical_workpaper_without_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_analyze(objectives, transcript, progress_callback=None, historical_rcm=None):
+        captured["transcript"] = transcript
+        captured["historical_rcm"] = historical_rcm
+        captured["objective_no"] = objectives[0].objective_no
+        if progress_callback:
+            progress_callback(50, "模型正在复核")
+        return RCMRootAnalysis(results=[
+            RCMRowAnalysis(
+                objective_no=objectives[0].objective_no,
+                current_control_activities="",
+                control_frequency="",
+                walkthrough_document="",
+                control_gap="",
+                deficiency="无",
+                is_deficiency=False,
+                reference="",
+            )
+        ])
+
+    monkeypatch.setattr(main, "analyze_rcm", fake_analyze)
+    main._rcm_analysis_jobs.clear()
+
+    async def run_job_flow() -> httpx.Response:
+        submitted = await _request(
+            "POST",
+            "/jobs/rcm-analysis",
+            files={
+                "historical_rcm_file": (
+                    "history.xlsx",
+                    _workbook_bytes(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()["job_id"]
+        status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        for _ in range(100):
+            if status.json()["status"] in {"completed", "failed"}:
+                break
+            await asyncio.sleep(0.01)
+            status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        return status
+
+    status = asyncio.run(run_job_flow())
+
+    assert status.json()["status"] == "completed"
+    assert captured["transcript"] == ""
+    assert isinstance(captured["historical_rcm"], str)
+    assert "history.xlsx" in captured["historical_rcm"]
+    assert captured["objective_no"] == "1"
+    main._rcm_analysis_jobs.clear()
+
+
+def test_rcm_analysis_job_accepts_historical_csv_with_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_analyze(objectives, transcript, progress_callback=None, historical_rcm=None):
+        captured["transcript"] = transcript
+        captured["historical_rcm"] = historical_rcm
+        return RCMRootAnalysis(results=[
+            RCMRowAnalysis(
+                objective_no=objectives[0].objective_no,
+                current_control_activities="",
+                control_frequency="",
+                walkthrough_document="",
+                control_gap="",
+                deficiency="无",
+                is_deficiency=False,
+                reference="",
+            )
+        ])
+
+    monkeypatch.setattr(main, "analyze_rcm", fake_analyze)
+    main._rcm_analysis_jobs.clear()
+    historical_csv = (
+        "Control objective No.,Control objective,Key Procedure,Deficiency\n"
+        "1,Bank reconciliation.,Monthly,无\n"
+    ).encode("utf-8")
+
+    async def run_job_flow() -> httpx.Response:
+        submitted = await _request(
+            "POST",
+            "/jobs/rcm-analysis",
+            files={
+                "file": (
+                    "controls.xlsx",
+                    _workbook_bytes(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                ),
+                "historical_rcm_file": ("history.csv", historical_csv, "text/csv"),
+            },
+            data={"transcript": "新访谈逐字稿"},
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()["job_id"]
+        status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        for _ in range(100):
+            if status.json()["status"] in {"completed", "failed"}:
+                break
+            await asyncio.sleep(0.01)
+            status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        return status
+
+    status = asyncio.run(run_job_flow())
+
+    assert status.json()["status"] == "completed"
+    assert captured["transcript"] == "新访谈逐字稿"
+    assert "history.csv" in captured["historical_rcm"]
+    main._rcm_analysis_jobs.clear()
+
 
 
 def test_transcript_correction_endpoint_returns_corrected_segments(

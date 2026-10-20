@@ -204,14 +204,84 @@ def _timestamp_seconds(hours: str, minutes: str, seconds: str) -> float:
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
 
 
-def _analyze_rcm_batch(
+_FIRST_PASS_INSTRUCTION = (
+    "你是港资／外资企业内审工作底稿助理。输入只包含完整访谈的一段内容和一批 RCM 控制目标。"
+    "请只基于当前片段中的直接证据分析；其他访谈片段会由系统分别分析后合并，"
+    "不可因当前片段未提及某事项就推断完整访谈也未提及。请严格按以下四步处理当前片段："
+    "1）先阅读完整逐字稿；2）依照输入 RCM 的原始顺序，逐条对照 Control objective "
+    "及 Key Procedure，将逐字稿中有直接证据支持的内容归类至 Current Control Activities "
+    "及 Frequency of control activities；3）结合已提取的活动和频率与控制目标比较，识别"
+    "有访谈证据支持的控制差距及 Deficiency；4）填写 Walkthrough document 和 Reference。"
+    "本轮没有历史底稿，属于常规首次归类：historical_status 一律填空字串；updated_status "
+    "依据结论填「合规」或「缺陷」；change_type 在识别到缺陷时填「新增缺陷」，否则填「无变动」。"
+    "必须遵守以下证据及空值规则：所有判断只能依据访谈逐字稿，RCM 目标和程序只用于"
+    "确定匹配范围，不能当作企业实际执行控制的证据。Current Control Activities 应客观"
+    "摘录或忠实概述受访者明确描述的现行做法，不得补充逐字稿没有提及的审批、复核、"
+    "文件或系统控制；Frequency 只填写逐字稿明确说明的频率（如每月、每年、按需、单次、"
+    "季度），未说明则填空字串，不得推断。若逐字稿完全没有提及与某控制目标相关的信息，"
+    "Current Control Activities、Frequency、Walkthrough document、Control gap、"
+    "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若当前访谈片段"
+    "有相关控制信息，"
+    "但访谈没有明确证明缺陷，Deficiency 填「无」，is_deficiency 填 false；不得把访谈"
+    "未提及、证据不足或无法核实本身判为缺陷。只有访谈明确证明控制不存在、未执行、"
+    "执行不完整或未按访谈所述频率执行时，才填写具体 Deficiency 并将 is_deficiency 设为"
+    "true；Control gap 只描述访谈证据明确显示的实际差异。Walkthrough document 应以"
+    "繁体中文简洁记录访谈所述的流程/执行方式，不增加未提及事实。Reference 只引用逐字稿"
+    "中可用的时间戳区间；没有可用时间戳则留空，不得编造引用。所有文字字段使用繁体中文"
+    "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
+    "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote）；"
+    "start/end 是该录音内以秒为单位的数字，不得编造或跨录音拼接；"
+    "同一条分析可引用多个录音。若相关证据不足，evidence 使用空数组。"
+)
+
+_INCREMENTAL_INSTRUCTION = (
+    "你是港资／外资企业内审工作底稿助理。本轮同时提供历史已归类好的 RCM 底稿和新访谈逐字稿，"
+    "请执行【增量更新与重新归类】。请按以下步骤处理："
+    "1）先完整阅读历史底稿，理解每个控制点（Control objective）的既有状态与结论；"
+    "2）阅读新访谈逐字稿，判断新访谈是否修正了历史条目状态（例如将历史「合规」修正为「缺陷」）、"
+    "是否带来新的风险点或补充了新的控制活动证据；"
+    "3）对每个控制点分别输出 historical_status（历史底稿中的既有状态）、updated_status（结合新访谈后的状态）、"
+    "change_type（无变动/状态修正/新增缺陷）以及缺陷描述与证据溯源。"
+    "绝对禁止全量覆盖：新访谈没有涉及的历史条目必须完整保留其历史结论，不得删除、改写或重述；"
+    "只有新访谈提供了直接证据时才更新该条目并给出新证据。没有新证据的条目，updated_status 与 "
+    "historical_status 保持一致，change_type 填「无变动」。"
+    "证据规则与首次归类相同：所有判断只能依据访谈逐字稿，不得把 RCM 目标或历史结论本身当作证据；"
+    "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
+    "start/end 以秒为单位，不得编造或跨录音拼接；没有新证据时 evidence 使用空数组。"
+    "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
+)
+
+_REVIEW_INSTRUCTION = (
+    "你是港资／外资企业内审工作底稿助理。本轮仅提供历史已归类好的 RCM 底稿，没有新访谈逐字稿，"
+    "请执行【历史底稿复核】。请对历史 RCM 表格进行重新审视、结构对齐与合规性检查："
+    "1）核对每个控制点的编号、控制目标、关键程序与归类结论是否结构对齐、自洽；"
+    "2）检查历史归类结论是否完整、合规，是否存在明显遗漏、矛盾或需要修正的归类；"
+    "3）对每个控制点输出 historical_status（历史底稿记录的既有状态）、updated_status（复核后的状态）、"
+    "change_type（无变动/状态修正/新增缺陷）以及复核说明（写入 deficiency 或 control_gap）。"
+    "由于没有新访谈证据，evidence 一律使用空数组，reference 留空，不得编造证据或时间戳。"
+    "复核只能基于历史底稿本身的内容，不得凭空添加未记载的控制活动或缺陷。"
+    "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
+)
+
+_OUTPUT_JSON_EXAMPLE = (
+    '{"results":[{"objective_no":"exact RCM identifier",'
+    '"rcm_id":"控制点编号","historical_status":"string","updated_status":"string",'
+    '"change_type":"无变动|状态修正|新增缺陷","current_control_activities":"string",'
+    '"control_frequency":"string","walkthrough_document":"string","control_gap":"string",'
+    '"deficiency":"string","is_deficiency":false,"reference":"string",'
+    '"evidence":[{"source_id":"source id from transcript",'
+    '"source_name":"file name from transcript","speaker":"说话人","quote":"原话",'
+    '"start":0.0,"end":5.0}]}]}'
+)
+
+
+def _build_analysis_prompt(
     objectives: list[RCMObjective],
     transcript: str,
-    progress_callback: Callable[[int, str], None] | None = None,
-) -> RCMRootAnalysis:
-    provider, api_key, base_url, model = _client_settings()
-    if progress_callback:
-        progress_callback(10, "正在整理 RCM 控制目标与访谈证据")
+    historical_rcm: str | None,
+) -> str:
+    has_history = bool(historical_rcm and historical_rcm.strip())
+    has_transcript = bool(transcript.strip())
 
     objective_context = [
         {
@@ -221,52 +291,62 @@ def _analyze_rcm_batch(
         }
         for objective in objectives
     ]
-    prompt = (
-        "你是港资／外资企业内审工作底稿助理。输入只包含完整访谈的一段内容和一批 RCM 控制目标。"
-        "请只基于当前片段中的直接证据分析；其他访谈片段会由系统分别分析后合并，"
-        "不可因当前片段未提及某事项就推断完整访谈也未提及。请严格按以下四步处理当前片段："
-        "1）先阅读完整逐字稿；2）依照输入 RCM 的原始顺序，逐条对照 Control objective "
-        "及 Key Procedure，将逐字稿中有直接证据支持的内容归类至 Current Control Activities "
-        "及 Frequency of control activities；3）结合已提取的活动和频率与控制目标比较，识别"
-        "有访谈证据支持的控制差距及 Deficiency；4）填写 Walkthrough document 和 Reference。"
-        "必须遵守以下证据及空值规则：所有判断只能依据访谈逐字稿，RCM 目标和程序只用于"
-        "确定匹配范围，不能当作企业实际执行控制的证据。Current Control Activities 应客观"
-        "摘录或忠实概述受访者明确描述的现行做法，不得补充逐字稿没有提及的审批、复核、"
-        "文件或系统控制；Frequency 只填写逐字稿明确说明的频率（如每月、每年、按需、单次、"
-        "季度），未说明则填空字串，不得推断。若逐字稿完全没有提及与某控制目标相关的信息，"
-        "Current Control Activities、Frequency、Walkthrough document、Control gap、"
-        "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若当前访谈片段"
-        "有相关控制信息，"
-        "但访谈没有明确证明缺陷，Deficiency 填「无」，is_deficiency 填 false；不得把访谈"
-        "未提及、证据不足或无法核实本身判为缺陷。只有访谈明确证明控制不存在、未执行、"
-        "执行不完整或未按访谈所述频率执行时，才填写具体 Deficiency 并将 is_deficiency 设为"
-        "true；Control gap 只描述访谈证据明确显示的实际差异。Walkthrough document 应以"
-        "繁体中文简洁记录访谈所述的流程/执行方式，不增加未提及事实。Reference 只引用逐字稿"
-        "中可用的时间戳区间；没有可用时间戳则留空，不得编造引用。所有文字字段使用繁体中文"
-        "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
-        "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名和时间范围；"
-        "start/end 是该录音内以秒为单位的数字，不得编造或跨录音拼接；"
-        "同一条分析可引用多个录音。若相关证据不足，evidence 使用空数组。"
+
+    if has_history and has_transcript:
+        mode_instruction = _INCREMENTAL_INSTRUCTION
+    elif has_history:
+        mode_instruction = _REVIEW_INSTRUCTION
+    else:
+        mode_instruction = _FIRST_PASS_INSTRUCTION
+
+    output_rules = (
         f"必须恰好输出 {len(objectives)} 条结果，一条 Control objective 对应一条，保持输入"
         "顺序、objective_no 原值不变，不得合并、遗漏或重复。只返回有效 JSON，不要 Markdown "
         "或说明，格式如下："
-        '{"results":[{"objective_no":"exact RCM identifier",'
-        '"current_control_activities":"string","control_frequency":"string",'
-        '"walkthrough_document":"string","control_gap":"string","deficiency":"string",'
-        '"is_deficiency":false,"reference":"string",'
-        '"evidence":[{"source_id":"source id from transcript",'
-        '"source_name":"file name from transcript","start":0.0,"end":5.0}]}]}. '
-        "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围。"
-        "所有文字字段均必须存在且为字串；"
-        "没有适用内容时使用空字串，不要填写「未提及」或自行添加解释；is_deficiency 必须为 "
-        "JSON 布林值。字段分别对应 RCM 表格的 Current Control Activities、Frequency of "
-        "control activities、Walkthrough document、Control gap noted in walkthough document "
-        "screening、Deficiency、Reference with issue log；Control objective 由原始 RCM "
-        "保留，不得改写。\n\n"
-        f"<rcm_objectives>\n{json.dumps(objective_context, ensure_ascii=False)}\n"
-        f"</rcm_objectives>\n\n<interview_transcript>\n{transcript}\n"
-        "</interview_transcript>"
+        f"{_OUTPUT_JSON_EXAMPLE}. "
+        "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围，speaker 为说话人、"
+        "quote 为该说话人的原话。所有文字字段均必须存在且为字串；没有适用内容时使用空字串，"
+        "不要填写「未提及」或自行添加解释；is_deficiency 必须为 JSON 布林值。字段分别对应 RCM "
+        "表格的 Current Control Activities、Frequency of control activities、Walkthrough "
+        "document、Control gap、Deficiency 与 Reference；Control objective 由原始 RCM 保留，"
+        "不得改写。rcm_id 使用该控制点在 RCM 中的编号，与 objective_no 一致。"
     )
+
+    parts: list[str] = [
+        mode_instruction,
+        output_rules,
+        f"<rcm_objectives>\n{json.dumps(objective_context, ensure_ascii=False)}\n</rcm_objectives>",
+    ]
+    if has_history:
+        parts.append(f"<historical_rcm>\n{historical_rcm}\n</historical_rcm>")
+    parts.append(f"<interview_transcript>\n{transcript}\n</interview_transcript>")
+    return "\n\n".join(parts)
+
+
+def _merge_change_type(values: list[str]) -> str:
+    priority = {"新增缺陷": 3, "状态修正": 2, "无变动": 1}
+    best = ""
+    best_priority = -1
+    for value in values:
+        normalized = value.strip()
+        if priority.get(normalized, 0) > best_priority:
+            best = normalized
+            best_priority = priority.get(normalized, 0)
+    return best
+
+
+
+def _analyze_rcm_batch(
+    objectives: list[RCMObjective],
+    transcript: str,
+    historical_rcm: str | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
+) -> RCMRootAnalysis:
+    provider, api_key, base_url, model = _client_settings()
+    if progress_callback:
+        progress_callback(10, "正在整理 RCM 控制目标与访谈证据")
+
+    prompt = _build_analysis_prompt(objectives, transcript, historical_rcm)
 
     try:
         if progress_callback:
@@ -470,6 +550,10 @@ def _merge_analysis_rows(
 
     return RCMRowAnalysis(
         objective_no=objective.objective_no,
+        rcm_id=_merge_text([row.rcm_id for row in partial_rows]) or objective.objective_no,
+        historical_status=_merge_text([row.historical_status for row in partial_rows]),
+        updated_status=_merge_text([row.updated_status for row in partial_rows]),
+        change_type=_merge_change_type([row.change_type for row in partial_rows]),
         current_control_activities=_merge_text(
             [row.current_control_activities for row in partial_rows]
         ),
@@ -506,9 +590,12 @@ def _run_analysis_request(
     transcript_chunk_count: int,
     objective_batch_count: int,
     progress_callback: Callable[[int, str], None] | None,
+    historical_rcm: str | None = None,
 ) -> RCMRootAnalysis:
     try:
-        return _analyze_rcm_batch(objective_batch, transcript_chunk, progress_callback)
+        return _analyze_rcm_batch(
+            objective_batch, transcript_chunk, historical_rcm, progress_callback
+        )
     except LLMAnalysisError as exc:
         raise LLMAnalysisError(
             f"第 {transcript_index + 1}/{transcript_chunk_count} 个访谈片段、"
@@ -522,6 +609,7 @@ def _run_analysis_requests_concurrently(
     objective_batches: list[list[RCMObjective]],
     partial_rows: dict[str, list[RCMRowAnalysis]],
     progress_callback: Callable[[int, str], None] | None,
+    historical_rcm: str | None = None,
 ) -> None:
     total_requests = len(requests)
     transcript_chunk_count = len(transcript_chunks)
@@ -584,6 +672,7 @@ def _run_analysis_requests_concurrently(
             lambda progress, message: report_batch_progress(
                 transcript_index, objective_index, progress, message
             ),
+            historical_rcm,
         )
         return transcript_index, objective_index, partial_analysis
 
@@ -615,6 +704,7 @@ def analyze_rcm(
     objectives: list[RCMObjective],
     transcript: str,
     progress_callback: Callable[[int, str], None] | None = None,
+    historical_rcm: str | None = None,
 ) -> RCMRootAnalysis:
     if not objectives:
         _client_settings()
@@ -651,6 +741,7 @@ def analyze_rcm(
             len(transcript_chunks),
             len(objective_batches),
             progress_callback,
+            historical_rcm,
         )
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
@@ -661,6 +752,7 @@ def analyze_rcm(
             objective_batches,
             partial_rows,
             progress_callback,
+            historical_rcm,
         )
 
     merged = RCMRootAnalysis(

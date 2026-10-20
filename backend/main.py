@@ -25,6 +25,7 @@ from backend.llm_analyzer import (
     analyze_rcm,
 )
 from backend.rcm_workbook import export_workpaper, read_rcm_objectives
+from backend.rcm_history import parse_historical_rcm, read_rcm_objectives_from_csv
 from backend.transcript_correction import correct_transcript
 from backend.schemas import (
     RCMPreview,
@@ -99,6 +100,7 @@ async def _run_rcm_analysis_job(
     job_id: str,
     objectives: list[RCMObjective],
     transcript: str,
+    historical_rcm: str | None = None,
 ) -> None:
     job = _rcm_analysis_jobs[job_id]
     _publish_rcm_analysis_event(
@@ -138,7 +140,7 @@ async def _run_rcm_analysis_job(
 
     try:
         analysis = await run_in_threadpool(
-            analyze_rcm, objectives, transcript, report_progress
+            analyze_rcm, objectives, transcript, report_progress, historical_rcm
         )
         _publish_rcm_analysis_event(
             job_id,
@@ -499,20 +501,53 @@ async def audio_segment(
     return Response(content=segment, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
+def _objectives_from(content: bytes, filename: str | None) -> list[RCMObjective]:
+    if Path(filename or "").suffix.lower() == ".csv":
+        return read_rcm_objectives_from_csv(content)
+    return read_rcm_objectives(content)
+
+
+async def _resolve_rcm_inputs(
+    file: UploadFile | None,
+    historical_rcm_file: UploadFile | None,
+) -> tuple[bytes, str | None]:
+    historical_rcm: str | None = None
+    historical_content: bytes | None = None
+    if historical_rcm_file is not None:
+        historical_content = await _read_upload(historical_rcm_file, MAX_WORKBOOK_BYTES)
+        historical_rcm = parse_historical_rcm(historical_content, historical_rcm_file.filename)
+
+    if file is not None:
+        content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
+        return content, historical_rcm
+    if historical_content is None:
+        raise HTTPException(
+            status_code=422,
+            detail="请上传 RCM 工作簿或历史 RCM 底稿表格。",
+        )
+    return historical_content, historical_rcm
+
+
 @app.post("/analyze", response_model=RCMRootAnalysis)
 async def analyze(
-    file: Annotated[UploadFile, File()],
-    transcript: Annotated[str, Form(min_length=1)],
+    file: Annotated[UploadFile | None, File()] = None,
+    transcript: Annotated[str, Form()] = "",
+    historical_rcm_file: Annotated[UploadFile | None, File()] = None,
 ) -> RCMRootAnalysis:
-    if not transcript.strip():
-        raise HTTPException(status_code=422, detail="Transcript must contain interview text.")
-    content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
+    content, historical_rcm = await _resolve_rcm_inputs(file, historical_rcm_file)
+    if not transcript.strip() and not historical_rcm:
+        raise HTTPException(
+            status_code=422,
+            detail="请在访谈逐字稿与历史 RCM 底稿中至少提供一项。",
+        )
     try:
-        objectives = read_rcm_objectives(content)
+        objectives = _objectives_from(content, file.filename if file else historical_rcm_file.filename if historical_rcm_file else None)
     except (ValueError, InvalidFileException) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
-        return await run_in_threadpool(analyze_rcm, objectives, transcript)
+        return await run_in_threadpool(
+            analyze_rcm, objectives, transcript.strip(), None, historical_rcm
+        )
     except LLMConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except LLMAnalysisError as exc:
@@ -525,14 +560,19 @@ async def analyze(
     status_code=202,
 )
 async def create_rcm_analysis_job(
-    file: Annotated[UploadFile, File()],
-    transcript: Annotated[str, Form(min_length=1)],
+    file: Annotated[UploadFile | None, File()] = None,
+    transcript: Annotated[str, Form()] = "",
+    historical_rcm_file: Annotated[UploadFile | None, File()] = None,
 ) -> RCMAnalysisJobResponse:
-    if not transcript.strip():
-        raise HTTPException(status_code=422, detail="Transcript must contain interview text.")
-    content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
+    content, historical_rcm = await _resolve_rcm_inputs(file, historical_rcm_file)
+    if not transcript.strip() and not historical_rcm:
+        raise HTTPException(
+            status_code=422,
+            detail="请在访谈逐字稿与历史 RCM 底稿中至少提供一项。",
+        )
+    filename = file.filename if file else historical_rcm_file.filename if historical_rcm_file else None
     try:
-        objectives = read_rcm_objectives(content)
+        objectives = _objectives_from(content, filename)
     except (ValueError, InvalidFileException) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -561,7 +601,7 @@ async def create_rcm_analysis_job(
         events=[response.model_dump(mode="json")],
     )
     _rcm_analysis_tasks[job_id] = asyncio.create_task(
-        _run_rcm_analysis_job(job_id, objectives, transcript)
+        _run_rcm_analysis_job(job_id, objectives, transcript.strip(), historical_rcm)
     )
     return response
 

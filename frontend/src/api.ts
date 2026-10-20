@@ -155,12 +155,14 @@ export async function transcribeWithProgress(
 }
 
 export async function analyzeRCMWithProgress(
-  file: File,
+  file: File | null,
   transcript: string,
   onProgress: (job: RCMAnalysisJob) => void,
+  historicalRcmFile?: File | null,
 ): Promise<RCMRootAnalysis> {
   const body = new FormData();
-  body.append("file", file);
+  if (file) body.append("file", file);
+  if (historicalRcmFile) body.append("historical_rcm_file", historicalRcmFile);
   body.append("transcript", transcript);
   const job = await request<RCMAnalysisJob>("/jobs/rcm-analysis", {
     method: "POST",
