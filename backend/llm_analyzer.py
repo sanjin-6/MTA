@@ -8,7 +8,7 @@ from collections.abc import Callable
 from openai import APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
 
-from backend.schemas import RCMObjective, RCMRootAnalysis
+from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
 
 logger = logging.getLogger(__name__)
 _SOURCE_TIMESTAMP_PATTERN = re.compile(
@@ -16,7 +16,15 @@ _SOURCE_TIMESTAMP_PATTERN = re.compile(
     r"\[(\d{2}):(\d{2}):(\d{2})-(\d{2}):(\d{2}):(\d{2})\]"
 )
 _SOURCE_NAME_PATTERN = re.compile(r"\[source_id=([^;\]]+); file=([^\]]*)\]")
+_TRANSCRIPT_LINE_PATTERN = re.compile(
+    r"^(?P<prefix>(?:\[source_id=[^\]\r\n]+\]\s*)?"
+    r"\[\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\]\s*[^:\r\n]+:\s*)"
+    r"(?P<text>.*)$"
+)
 LLM_ANALYSIS_TIMEOUT_SECONDS = 180
+TRANSCRIPT_CHUNK_MAX_CHARS = 6000
+TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
+OBJECTIVES_PER_ANALYSIS_REQUEST = 8
 
 
 class LLMConfigurationError(RuntimeError):
@@ -190,7 +198,7 @@ def _timestamp_seconds(hours: str, minutes: str, seconds: str) -> float:
     return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
 
 
-def analyze_rcm(
+def _analyze_rcm_batch(
     objectives: list[RCMObjective],
     transcript: str,
     progress_callback: Callable[[int, str], None] | None = None,
@@ -208,7 +216,9 @@ def analyze_rcm(
         for objective in objectives
     ]
     prompt = (
-        "你是港资／外资企业内审工作底稿助理。请严格按以下四步处理访谈逐字稿："
+        "你是港资／外资企业内审工作底稿助理。输入只包含完整访谈的一段内容和一批 RCM 控制目标。"
+        "请只基于当前片段中的直接证据分析；其他访谈片段会由系统分别分析后合并，"
+        "不可因当前片段未提及某事项就推断完整访谈也未提及。请严格按以下四步处理当前片段："
         "1）先阅读完整逐字稿；2）依照输入 RCM 的原始顺序，逐条对照 Control objective "
         "及 Key Procedure，将逐字稿中有直接证据支持的内容归类至 Current Control Activities "
         "及 Frequency of control activities；3）结合已提取的活动和频率与控制目标比较，识别"
@@ -219,7 +229,8 @@ def analyze_rcm(
         "文件或系统控制；Frequency 只填写逐字稿明确说明的频率（如每月、每年、按需、单次、"
         "季度），未说明则填空字串，不得推断。若逐字稿完全没有提及与某控制目标相关的信息，"
         "Current Control Activities、Frequency、Walkthrough document、Control gap、"
-        "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若有相关控制信息，"
+        "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若当前访谈片段"
+        "有相关控制信息，"
         "但访谈没有明确证明缺陷，Deficiency 填「无」，is_deficiency 填 false；不得把访谈"
         "未提及、证据不足或无法核实本身判为缺陷。只有访谈明确证明控制不存在、未执行、"
         "执行不完整或未按访谈所述频率执行时，才填写具体 Deficiency 并将 is_deficiency 设为"
@@ -303,7 +314,7 @@ def analyze_rcm(
         )
         raise LLMAnalysisError(
             f"{provider} 分析请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"
-            "请检查网络或模型服务状态，缩短访谈文本后重试。"
+            "请检查网络或模型服务状态；系统已自动拆分较长访谈，请稍后重试。"
         ) from exc
     except APIStatusError as exc:
         logger.error(
@@ -330,3 +341,187 @@ def analyze_rcm(
     if analysis is None:
         raise LLMAnalysisError(f"The {provider} model did not return a structured RCM analysis.")
     return _validate_analysis(analysis, objectives, transcript)
+
+
+def _split_transcript(transcript: str) -> list[str]:
+    lines = [
+        fragment
+        for line in transcript.splitlines()
+        for fragment in _split_oversized_line(line)
+    ]
+    if not lines:
+        return [transcript]
+
+    chunks: list[str] = []
+    start = 0
+    while start < len(lines):
+        end = start
+        chunk_chars = 0
+        while end < len(lines):
+            line_chars = len(lines[end]) + (1 if end > start else 0)
+            if end > start and chunk_chars + line_chars > TRANSCRIPT_CHUNK_MAX_CHARS:
+                break
+            chunk_chars += line_chars
+            end += 1
+
+        chunks.append("\n".join(lines[start:end]))
+        if end == len(lines):
+            break
+        start = max(start + 1, end - TRANSCRIPT_CHUNK_OVERLAP_LINES)
+    return chunks
+
+
+def _split_oversized_line(line: str) -> list[str]:
+    if len(line) <= TRANSCRIPT_CHUNK_MAX_CHARS:
+        return [line]
+
+    match = _TRANSCRIPT_LINE_PATTERN.match(line)
+    prefix = match.group("prefix") if match else ""
+    text = match.group("text") if match else line
+    fragment_size = TRANSCRIPT_CHUNK_MAX_CHARS - len(prefix)
+    if fragment_size <= 0:
+        return [line]
+
+    return [
+        prefix + text[index : index + fragment_size]
+        for index in range(0, len(text), fragment_size)
+    ]
+
+
+def _merge_text(values: list[str], *, ignore_none: bool = False) -> str:
+    merged: list[str] = []
+    for value in values:
+        normalized = value.strip()
+        if not normalized or (ignore_none and normalized == "无"):
+            continue
+        if normalized not in merged:
+            merged.append(normalized)
+    return "\n".join(merged)
+
+
+def _merge_analysis_rows(
+    objective: RCMObjective,
+    partial_rows: list[RCMRowAnalysis],
+) -> RCMRowAnalysis:
+    deficiency_rows = [row for row in partial_rows if row.is_deficiency]
+    deficiency = _merge_text(
+        [row.deficiency for row in deficiency_rows],
+        ignore_none=True,
+    )
+    if not deficiency and not deficiency_rows:
+        deficiency = _merge_text([row.deficiency for row in partial_rows])
+
+    evidence_by_key = {}
+    for row in partial_rows:
+        for evidence in row.evidence:
+            key = (evidence.source_id, evidence.start, evidence.end)
+            current = evidence_by_key.get(key)
+            if current is None or (not current.source_name and evidence.source_name):
+                evidence_by_key[key] = evidence
+
+    return RCMRowAnalysis(
+        objective_no=objective.objective_no,
+        current_control_activities=_merge_text(
+            [row.current_control_activities for row in partial_rows]
+        ),
+        control_frequency=_merge_text(
+            [row.control_frequency for row in partial_rows],
+            ignore_none=True,
+        ),
+        walkthrough_document=_merge_text(
+            [row.walkthrough_document for row in partial_rows]
+        ),
+        control_gap=_merge_text([row.control_gap for row in partial_rows]),
+        deficiency=deficiency,
+        is_deficiency=bool(deficiency_rows),
+        reference=_merge_text(
+            [row.reference for row in partial_rows],
+            ignore_none=True,
+        ),
+        evidence=list(evidence_by_key.values()),
+    )
+
+
+def analyze_rcm(
+    objectives: list[RCMObjective],
+    transcript: str,
+    progress_callback: Callable[[int, str], None] | None = None,
+) -> RCMRootAnalysis:
+    if not objectives:
+        _client_settings()
+        raise LLMAnalysisError("No RCM control objectives were provided.")
+
+    transcript_chunks = _split_transcript(transcript)
+    objective_batches = [
+        objectives[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
+        for index in range(0, len(objectives), OBJECTIVES_PER_ANALYSIS_REQUEST)
+    ]
+    requests = [
+        (transcript_index, objective_index, transcript_chunk, objective_batch)
+        for transcript_index, transcript_chunk in enumerate(transcript_chunks)
+        for objective_index, objective_batch in enumerate(objective_batches)
+    ]
+    partial_rows: dict[str, list[RCMRowAnalysis]] = {
+        objective.objective_no: [] for objective in objectives
+    }
+    total_requests = len(requests)
+
+    for request_index, (
+        transcript_index,
+        objective_index,
+        transcript_chunk,
+        objective_batch,
+    ) in enumerate(requests):
+        logger.info(
+            "Starting RCM analysis batch %d/%d: transcript chunk %d/%d, "
+            "%d transcript characters, %d objectives.",
+            request_index + 1,
+            total_requests,
+            transcript_index + 1,
+            len(transcript_chunks),
+            len(transcript_chunk),
+            len(objective_batch),
+        )
+
+        def report_batch_progress(progress: int, message: str) -> None:
+            if progress_callback is None:
+                return
+            if total_requests == 1:
+                progress_callback(progress, message)
+                return
+            overall_progress = min(
+                99,
+                int(((request_index + progress / 100) / total_requests) * 100),
+            )
+            progress_callback(
+                overall_progress,
+                f"访谈片段 {transcript_index + 1}/{len(transcript_chunks)}，"
+                f"控制目标批次 {objective_index + 1}/{len(objective_batches)}：{message}",
+            )
+
+        try:
+            partial_analysis = _analyze_rcm_batch(
+                objective_batch,
+                transcript_chunk,
+                report_batch_progress,
+            )
+        except LLMAnalysisError as exc:
+            raise LLMAnalysisError(
+                f"第 {transcript_index + 1}/{len(transcript_chunks)} 个访谈片段、"
+                f"第 {objective_index + 1}/{len(objective_batches)} 批控制目标分析失败：{exc}"
+            ) from exc
+        for result in partial_analysis.results:
+            partial_rows[result.objective_no].append(result)
+
+    merged = RCMRootAnalysis(
+        results=[
+            _merge_analysis_rows(
+                objective,
+                partial_rows[objective.objective_no],
+            )
+            for objective in objectives
+        ]
+    )
+    if progress_callback and total_requests > 1:
+        progress_callback(95, "所有访谈分段已完成，正在合并并校验证据")
+    return _validate_analysis(merged, objectives, transcript)

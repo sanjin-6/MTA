@@ -151,6 +151,19 @@ async def _run_rcm_analysis_job(
                 analysis=analysis,
             ),
         )
+    except LLMAnalysisError as exc:
+        logger.error("RCM analysis job %s failed: %s", job_id, exc)
+        _publish_rcm_analysis_event(
+            job_id,
+            RCMAnalysisJobResponse(
+                job_id=job_id,
+                status="failed",
+                progress=job.response.progress,
+                stage="failed",
+                message="RCM 诊断失败",
+                error=str(exc),
+            ),
+        )
     except Exception as exc:
         logger.exception("RCM analysis job %s failed.", job_id)
         _publish_rcm_analysis_event(

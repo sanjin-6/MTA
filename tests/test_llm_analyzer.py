@@ -12,7 +12,12 @@ from backend.llm_analyzer import (
     _validate_analysis,
     analyze_rcm,
 )
-from backend.schemas import EvidenceReference, RCMObjective, RCMRootAnalysis, RCMRowAnalysis
+from backend.schemas import (
+    EvidenceReference,
+    RCMObjective,
+    RCMRootAnalysis,
+    RCMRowAnalysis,
+)
 
 
 def _result(objective_no: str) -> RCMRowAnalysis:
@@ -381,7 +386,173 @@ def test_qwen_analysis_timeout_returns_actionable_error(
 
     assert captured["timeout"] == 180
     assert captured["max_retries"] == 0
-    assert "缩短访谈文本后重试" in str(exc_info.value)
+    assert "系统已自动拆分较长访谈" in str(exc_info.value)
+
+
+def test_long_transcript_is_split_and_partial_findings_are_merged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "TRANSCRIPT_CHUNK_MAX_CHARS", 70)
+    monkeypatch.setattr(llm_analyzer, "TRANSCRIPT_CHUNK_OVERLAP_LINES", 0)
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=s1; file=a.wav] [00:00:00-00:00:01] A: 第一段访谈证据"
+        "\n[source_id=s2; file=b.wav] [00:00:02-00:00:03] B: 第二段访谈证据"
+    )
+    calls: list[str] = []
+    responses = [
+        RCMRootAnalysis(
+            results=[
+                _result("1").model_copy(
+                    update={
+                        "current_control_activities": "第一段描述的审批流程",
+                        "walkthrough_document": "第一段流程摘要",
+                        "deficiency": "无",
+                        "evidence": [
+                            EvidenceReference(
+                                source_id="s1",
+                                source_name="a.wav",
+                                start=0,
+                                end=1,
+                            )
+                        ],
+                    }
+                )
+            ]
+        ),
+        RCMRootAnalysis(
+            results=[
+                _result("1").model_copy(
+                    update={
+                        "current_control_activities": "第二段描述的审批流程",
+                        "walkthrough_document": "第二段流程摘要",
+                        "control_gap": "第二段显示审批未完整执行",
+                        "deficiency": "审批未完整执行",
+                        "is_deficiency": True,
+                        "reference": "00:00:02-00:00:03",
+                        "evidence": [
+                            EvidenceReference(
+                                source_id="s2",
+                                source_name="b.wav",
+                                start=2,
+                                end=3,
+                            )
+                        ],
+                    }
+                )
+            ]
+        ),
+    ]
+
+    def create_completion(**kwargs: object) -> object:
+        calls.append(kwargs["messages"][1]["content"])
+        response_body = responses[len(calls) - 1].model_dump_json()
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=response_body))]
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([objective], transcript)
+
+    assert len(calls) == 2
+    assert "s1" in calls[0] and "s2" not in calls[0]
+    assert "s2" in calls[1] and "s1" not in calls[1]
+    assert analysis.results[0].current_control_activities == (
+        "第一段描述的审批流程\n第二段描述的审批流程"
+    )
+    assert analysis.results[0].walkthrough_document == "第一段流程摘要\n第二段流程摘要"
+    assert analysis.results[0].is_deficiency is True
+    assert analysis.results[0].deficiency == "审批未完整执行"
+    assert analysis.results[0].evidence == [
+        EvidenceReference(source_id="s1", source_name="a.wav", start=0, end=1),
+        EvidenceReference(source_id="s2", source_name="b.wav", start=2, end=3),
+    ]
+
+
+def test_single_oversized_transcript_line_is_split_without_losing_source_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(llm_analyzer, "TRANSCRIPT_CHUNK_MAX_CHARS", 100)
+    line = (
+        "[source_id=s1; file=a.wav] [00:00:00-00:00:05] A: "
+        + ("访谈内容" * 40)
+    )
+
+    chunks = llm_analyzer._split_transcript(line)
+
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    assert all("[source_id=s1; file=a.wav]" in chunk for chunk in chunks)
+    assert "".join(
+        chunk.removeprefix("[source_id=s1; file=a.wav] [00:00:00-00:00:05] A: ")
+        for chunk in chunks
+    ) == "访谈内容" * 40
+
+
+def test_many_objectives_are_split_into_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "OBJECTIVES_PER_ANALYSIS_REQUEST", 2)
+    objectives = [
+        RCMObjective(
+            objective_no=str(index),
+            control_objective=f"目标 {index}",
+            key_procedure="",
+            worksheet_row=index + 1,
+        )
+        for index in range(5)
+    ]
+    request_batches: list[list[str]] = []
+
+    def create_completion(**kwargs: object) -> object:
+        content = kwargs["messages"][1]["content"]
+        identifiers = [
+            objective.objective_no
+            for objective in objectives
+            if f'"objective_no": "{objective.objective_no}"' in content
+        ]
+        request_batches.append(identifiers)
+        response_body = RCMRootAnalysis(
+            results=[_result(identifier) for identifier in identifiers]
+        ).model_dump_json()
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=response_body))]
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm(objectives, "一段短访谈")
+
+    assert request_batches == [["0", "1"], ["2", "3"], ["4"]]
+    assert [result.objective_no for result in analysis.results] == [
+        objective.objective_no for objective in objectives
+    ]
 
 
 def test_qwen_rejects_invalid_json_analysis(
