@@ -85,6 +85,16 @@ class TranscriptionJobResponse(BaseModel):
     error: str | None = None
 
 
+class RCMAnalysisJobResponse(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed"]
+    progress: int = Field(ge=0, le=100)
+    stage: str
+    message: str
+    analysis: RCMRootAnalysis | None = None
+    error: str | None = None
+
+
 class VoiceprintProfile(BaseModel):
     feature_id: str = Field(min_length=1)
     display_name: str = Field(min_length=1)

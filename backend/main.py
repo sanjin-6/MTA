@@ -28,6 +28,8 @@ from backend.rcm_workbook import export_workpaper, read_rcm_objectives
 from backend.transcript_correction import correct_transcript
 from backend.schemas import (
     RCMPreview,
+    RCMAnalysisJobResponse,
+    RCMObjective,
     RCMRootAnalysis,
     TranscriptCorrectionRequest,
     TranscriptCorrectionResponse,
@@ -48,6 +50,7 @@ logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 500 * 1024 * 1024
 MAX_WORKBOOK_BYTES = 50 * 1024 * 1024
 MAX_STORED_TRANSCRIPTION_JOBS = 100
+MAX_STORED_RCM_ANALYSIS_JOBS = 100
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a"}
 
 app = FastAPI(title="Audit Interview Assistant", version="0.1.0")
@@ -63,6 +66,16 @@ class _TranscriptionJob:
 
 _transcription_jobs: dict[str, _TranscriptionJob] = {}
 _transcription_tasks: dict[str, asyncio.Task[None]] = {}
+
+
+@dataclass
+class _RCMAnalysisJob:
+    response: RCMAnalysisJobResponse
+    events: list[dict[str, object]] = field(default_factory=list)
+
+
+_rcm_analysis_jobs: dict[str, _RCMAnalysisJob] = {}
+_rcm_analysis_tasks: dict[str, asyncio.Task[None]] = {}
 _asr_semaphore = asyncio.Semaphore(1)
 
 
@@ -72,6 +85,87 @@ def _publish_job_event(job_id: str, response: TranscriptionJobResponse) -> None:
         return
     job.response = response
     job.events.append(response.model_dump(mode="json"))
+
+
+def _publish_rcm_analysis_event(job_id: str, response: RCMAnalysisJobResponse) -> None:
+    job = _rcm_analysis_jobs.get(job_id)
+    if job is None or job.response.status in {"completed", "failed"}:
+        return
+    job.response = response
+    job.events.append(response.model_dump(mode="json"))
+
+
+async def _run_rcm_analysis_job(
+    job_id: str,
+    objectives: list[RCMObjective],
+    transcript: str,
+) -> None:
+    job = _rcm_analysis_jobs[job_id]
+    _publish_rcm_analysis_event(
+        job_id,
+        job.response.model_copy(
+            update={
+                "status": "running",
+                "progress": 5,
+                "stage": "preparing",
+                "message": "正在准备 RCM 分析",
+            }
+        ),
+    )
+    event_loop = asyncio.get_running_loop()
+
+    def report_progress(progress: int, message: str) -> None:
+        stage = (
+            "preparing"
+            if progress <= 10
+            else "connecting"
+            if progress <= 20
+            else "validating"
+            if progress >= 85
+            else "model"
+        )
+        event_loop.call_soon_threadsafe(
+            _publish_rcm_analysis_event,
+            job_id,
+            RCMAnalysisJobResponse(
+                job_id=job_id,
+                status="running",
+                progress=progress,
+                stage=stage,
+                message=message,
+            ),
+        )
+
+    try:
+        analysis = await run_in_threadpool(
+            analyze_rcm, objectives, transcript, report_progress
+        )
+        _publish_rcm_analysis_event(
+            job_id,
+            RCMAnalysisJobResponse(
+                job_id=job_id,
+                status="completed",
+                progress=100,
+                stage="completed",
+                message="RCM 诊断完成",
+                analysis=analysis,
+            ),
+        )
+    except Exception as exc:
+        logger.exception("RCM analysis job %s failed.", job_id)
+        _publish_rcm_analysis_event(
+            job_id,
+            RCMAnalysisJobResponse(
+                job_id=job_id,
+                status="failed",
+                progress=job.response.progress,
+                stage="failed",
+                message="RCM 诊断失败",
+                error=str(exc),
+            ),
+        )
+    finally:
+        _rcm_analysis_tasks.pop(job_id, None)
 
 
 async def _run_transcription_job(job_id: str, audio_path: Path) -> None:
@@ -410,6 +504,95 @@ async def analyze(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except LLMAnalysisError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post(
+    "/jobs/rcm-analysis",
+    response_model=RCMAnalysisJobResponse,
+    status_code=202,
+)
+async def create_rcm_analysis_job(
+    file: Annotated[UploadFile, File()],
+    transcript: Annotated[str, Form(min_length=1)],
+) -> RCMAnalysisJobResponse:
+    if not transcript.strip():
+        raise HTTPException(status_code=422, detail="Transcript must contain interview text.")
+    content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
+    try:
+        objectives = read_rcm_objectives(content)
+    except (ValueError, InvalidFileException) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    for old_job_id, old_job in list(_rcm_analysis_jobs.items()):
+        if len(_rcm_analysis_jobs) < MAX_STORED_RCM_ANALYSIS_JOBS:
+            break
+        if old_job.response.status in {"completed", "failed"}:
+            _rcm_analysis_jobs.pop(old_job_id, None)
+            _rcm_analysis_tasks.pop(old_job_id, None)
+    if len(_rcm_analysis_jobs) >= MAX_STORED_RCM_ANALYSIS_JOBS:
+        raise HTTPException(
+            status_code=503,
+            detail="Too many RCM analysis jobs are running. Wait for one to finish and retry.",
+        )
+
+    job_id = uuid.uuid4().hex
+    response = RCMAnalysisJobResponse(
+        job_id=job_id,
+        status="queued",
+        progress=0,
+        stage="queued",
+        message="已接收诊断任务，等待分析",
+    )
+    _rcm_analysis_jobs[job_id] = _RCMAnalysisJob(
+        response=response,
+        events=[response.model_dump(mode="json")],
+    )
+    _rcm_analysis_tasks[job_id] = asyncio.create_task(
+        _run_rcm_analysis_job(job_id, objectives, transcript)
+    )
+    return response
+
+
+@app.get(
+    "/jobs/rcm-analysis/{job_id}",
+    response_model=RCMAnalysisJobResponse,
+)
+async def get_rcm_analysis_job(job_id: str) -> RCMAnalysisJobResponse:
+    job = _rcm_analysis_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="RCM analysis job was not found.")
+    return job.response
+
+
+@app.get("/jobs/rcm-analysis/{job_id}/events")
+async def rcm_analysis_job_events(job_id: str) -> StreamingResponse:
+    if job_id not in _rcm_analysis_jobs:
+        raise HTTPException(status_code=404, detail="RCM analysis job was not found.")
+
+    async def stream_events():
+        event_index = 0
+        last_heartbeat = asyncio.get_running_loop().time()
+        while True:
+            job = _rcm_analysis_jobs.get(job_id)
+            if job is None:
+                return
+            while event_index < len(job.events):
+                event = job.events[event_index]
+                event_index += 1
+                yield f"event: progress\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if job.response.status in {"completed", "failed"}:
+                return
+            await asyncio.sleep(0.25)
+            now = asyncio.get_running_loop().time()
+            if now - last_heartbeat >= 15:
+                yield ": keep-alive\n\n"
+                last_heartbeat = now
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/export")

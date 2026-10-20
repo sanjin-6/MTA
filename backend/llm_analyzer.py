@@ -3,8 +3,9 @@ import logging
 import os
 import re
 from collections import Counter
+from collections.abc import Callable
 
-from openai import APIStatusError, OpenAI, OpenAIError
+from openai import APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from backend.schemas import RCMObjective, RCMRootAnalysis
@@ -15,6 +16,7 @@ _SOURCE_TIMESTAMP_PATTERN = re.compile(
     r"\[(\d{2}):(\d{2}):(\d{2})-(\d{2}):(\d{2}):(\d{2})\]"
 )
 _SOURCE_NAME_PATTERN = re.compile(r"\[source_id=([^;\]]+); file=([^\]]*)\]")
+LLM_ANALYSIS_TIMEOUT_SECONDS = 180
 
 
 class LLMConfigurationError(RuntimeError):
@@ -191,8 +193,11 @@ def _timestamp_seconds(hours: str, minutes: str, seconds: str) -> float:
 def analyze_rcm(
     objectives: list[RCMObjective],
     transcript: str,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> RCMRootAnalysis:
     provider, api_key, base_url, model = _client_settings()
+    if progress_callback:
+        progress_callback(10, "正在整理 RCM 控制目标与访谈证据")
 
     objective_context = [
         {
@@ -247,10 +252,16 @@ def analyze_rcm(
     )
 
     try:
+        if progress_callback:
+            progress_callback(20, "正在连接分析模型")
         client_options: dict[str, str] = {"api_key": api_key}
         if base_url:
             client_options["base_url"] = base_url
-        client = OpenAI(**client_options)
+        client = OpenAI(
+            **client_options,
+            timeout=LLM_ANALYSIS_TIMEOUT_SECONDS,
+            max_retries=0,
+        )
         messages = [
             {
                 "role": "system",
@@ -261,6 +272,8 @@ def analyze_rcm(
             },
             {"role": "user", "content": prompt},
         ]
+        if progress_callback:
+            progress_callback(35, "模型正在分析访谈并匹配 RCM 控制目标")
         if provider == "qwen":
             response = client.chat.completions.create(
                 model=model,
@@ -270,6 +283,8 @@ def analyze_rcm(
             content = response.choices[0].message.content
             if not content:
                 raise LLMAnalysisError("The Qwen model did not return a JSON analysis.")
+            if progress_callback:
+                progress_callback(85, "模型已返回结果，正在校验证据来源")
             analysis = RCMRootAnalysis.model_validate_json(content)
         else:
             response = client.beta.chat.completions.parse(
@@ -278,6 +293,18 @@ def analyze_rcm(
                 response_format=RCMRootAnalysis,
             )
             analysis = response.choices[0].message.parsed
+            if progress_callback:
+                progress_callback(85, "模型已返回结果，正在校验证据来源")
+    except APITimeoutError as exc:
+        logger.error(
+            "%s analysis request timed out after %s seconds.",
+            provider,
+            LLM_ANALYSIS_TIMEOUT_SECONDS,
+        )
+        raise LLMAnalysisError(
+            f"{provider} 分析请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"
+            "请检查网络或模型服务状态，缩短访谈文本后重试。"
+        ) from exc
     except APIStatusError as exc:
         logger.error(
             "%s analysis request failed with HTTP %s (%s).",

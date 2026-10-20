@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from openai import APIStatusError
+from openai import APIStatusError, APITimeoutError
 
 from backend import llm_analyzer
 from backend.llm_analyzer import (
@@ -265,13 +265,21 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
         )
     ]
 
-    analysis = analyze_rcm(objectives, "访谈逐字稿")
+    progress: list[tuple[int, str]] = []
+    analysis = analyze_rcm(
+        objectives,
+        "访谈逐字稿",
+        lambda percent, message: progress.append((percent, message)),
+    )
 
     assert analysis.results[0].objective_no == "1"
     assert captured["client"] == {
         "api_key": "test-key",
         "base_url": "https://example.test/v1",
+        "timeout": 180,
+        "max_retries": 0,
     }
+    assert [percent for percent, _ in progress] == [10, 20, 35, 85]
     assert captured["model"] == "qwen3.5-plus"
     assert captured["response_format"] == {"type": "json_object"}
     assert "JSON" in captured["messages"][1]["content"]
@@ -325,7 +333,11 @@ def test_openai_analysis_keeps_structured_outputs(
     analysis = analyze_rcm(objectives, "访谈逐字稿")
 
     assert analysis == expected
-    assert captured["client"] == {"api_key": "test-openai-key"}
+    assert captured["client"] == {
+        "api_key": "test-openai-key",
+        "timeout": 180,
+        "max_retries": 0,
+    }
     assert captured["model"] == "gpt-4o-test"
     assert captured["response_format"] is RCMRootAnalysis
 
@@ -336,6 +348,40 @@ def test_qwen_requires_dashscope_api_key(monkeypatch: pytest.MonkeyPatch) -> Non
 
     with pytest.raises(LLMConfigurationError, match="DASHSCOPE_API_KEY is not set"):
         analyze_rcm([], "访谈逐字稿")
+
+
+def test_qwen_analysis_timeout_returns_actionable_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    captured: dict[str, object] = {}
+
+    def fail_request(**kwargs: object) -> object:
+        raise APITimeoutError(request=httpx.Request("POST", "https://example.test"))
+
+    def fake_openai(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=fail_request)
+            )
+        )
+
+    monkeypatch.setattr(llm_analyzer, "OpenAI", fake_openai)
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="1",
+        key_procedure="",
+        worksheet_row=2,
+    )
+
+    with pytest.raises(LLMAnalysisError, match="180 秒") as exc_info:
+        analyze_rcm([objective], "访谈逐字稿")
+
+    assert captured["timeout"] == 180
+    assert captured["max_retries"] == 0
+    assert "缩短访谈文本后重试" in str(exc_info.value)
 
 
 def test_qwen_rejects_invalid_json_analysis(

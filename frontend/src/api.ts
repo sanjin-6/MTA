@@ -1,5 +1,6 @@
 import type {
   RCMObjective,
+  RCMAnalysisJob,
   RCMRootAnalysis,
   TranscriptionJob,
   TranscriptSegment,
@@ -153,14 +154,82 @@ export async function transcribeWithProgress(
   });
 }
 
-export function analyzeRCM(
+export async function analyzeRCMWithProgress(
   file: File,
   transcript: string,
+  onProgress: (job: RCMAnalysisJob) => void,
 ): Promise<RCMRootAnalysis> {
   const body = new FormData();
   body.append("file", file);
   body.append("transcript", transcript);
-  return request("/analyze", { method: "POST", body });
+  const job = await request<RCMAnalysisJob>("/jobs/rcm-analysis", {
+    method: "POST",
+    body,
+  });
+
+  return new Promise((resolve, reject) => {
+    const events = new EventSource(
+      `/jobs/rcm-analysis/${encodeURIComponent(job.job_id)}/events`,
+    );
+    let settled = false;
+    let polling = false;
+    let pollTimer: number | undefined;
+
+    const finish = (callback: () => void) => {
+      if (settled) return;
+      settled = true;
+      events.close();
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+      callback();
+    };
+    const applyUpdate = (update: RCMAnalysisJob) => {
+      onProgress(update);
+      if (update.status === "completed") {
+        const analysis = update.analysis;
+        if (!analysis) {
+          finish(() => reject(new Error("RCM 诊断任务完成，但没有返回分析结果。")));
+        } else {
+          finish(() => resolve(analysis));
+        }
+      } else if (update.status === "failed") {
+        finish(() => reject(new Error(update.error || update.message)));
+      }
+    };
+
+    events.addEventListener("progress", (event: MessageEvent<string>) => {
+      try {
+        applyUpdate(JSON.parse(event.data) as RCMAnalysisJob);
+      } catch (error) {
+        finish(() => reject(
+          error instanceof Error ? error : new Error("读取 RCM 诊断进度失败。"),
+        ));
+      }
+    });
+
+    const pollStatus = async () => {
+      if (settled || polling) return;
+      polling = true;
+      try {
+        const latest = await request<RCMAnalysisJob>(
+          `/jobs/rcm-analysis/${encodeURIComponent(job.job_id)}`,
+        );
+        applyUpdate(latest);
+      } catch (error) {
+        finish(() => reject(
+          error instanceof Error ? error : new Error("读取 RCM 诊断任务状态失败。"),
+        ));
+      } finally {
+        polling = false;
+        if (!settled) pollTimer = window.setTimeout(() => void pollStatus(), 1000);
+      }
+    };
+
+    events.onerror = () => {
+      if (settled) return;
+      events.close();
+      void pollStatus();
+    };
+  });
 }
 
 export async function exportWorkpaper(

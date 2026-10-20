@@ -74,3 +74,13 @@ export interface TranscriptionJob {
   speaker_matches?: SpeakerMatch[];
   error?: string | null;
 }
+
+export interface RCMAnalysisJob {
+  job_id: string;
+  status: JobStatus;
+  progress: number;
+  stage: string;
+  message: string;
+  analysis?: RCMRootAnalysis | null;
+  error?: string | null;
+}

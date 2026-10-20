@@ -8,7 +8,13 @@ from openpyxl import Workbook
 
 from backend import main
 from backend.main import app
-from backend.schemas import TranscriptCorrectionResponse, TranscriptSegment
+from backend.llm_analyzer import LLMAnalysisError
+from backend.schemas import (
+    RCMRootAnalysis,
+    RCMRowAnalysis,
+    TranscriptCorrectionResponse,
+    TranscriptSegment,
+)
 
 
 async def _request(method: str, path: str, **kwargs) -> httpx.Response:
@@ -171,6 +177,101 @@ def test_transcription_job_rejects_unknown_id() -> None:
     response = asyncio.run(_request("GET", "/jobs/missing"))
 
     assert response.status_code == 404
+
+
+def test_rcm_analysis_job_publishes_sse_progress_and_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_analyze(objectives, transcript, progress_callback=None):
+        assert transcript == "访谈逐字稿"
+        assert progress_callback is not None
+        progress_callback(35, "模型正在分析")
+        return RCMRootAnalysis(results=[
+            RCMRowAnalysis(
+                objective_no=objectives[0].objective_no,
+                current_control_activities="",
+                control_frequency="",
+                walkthrough_document="",
+                control_gap="",
+                deficiency="",
+                is_deficiency=False,
+                reference="",
+            )
+        ])
+
+    monkeypatch.setattr(main, "analyze_rcm", fake_analyze)
+    main._rcm_analysis_jobs.clear()
+
+    async def run_job_flow() -> tuple[httpx.Response, httpx.Response]:
+        submitted = await _request(
+            "POST",
+            "/jobs/rcm-analysis",
+            files={"file": ("controls.xlsx", _workbook_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            data={"transcript": "访谈逐字稿"},
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()["job_id"]
+        status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        for _ in range(100):
+            if status.json()["status"] in {"completed", "failed"}:
+                break
+            await asyncio.sleep(0.01)
+            status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        events = await _request("GET", f"/jobs/rcm-analysis/{job_id}/events")
+        return status, events
+
+    status, events = asyncio.run(run_job_flow())
+
+    assert status.json()["status"] == "completed"
+    assert status.json()["analysis"]["results"][0]["objective_no"] == "1"
+    payloads = [
+        json.loads(line.removeprefix("data: "))
+        for line in events.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [payload["status"] for payload in payloads] == [
+        "queued",
+        "running",
+        "running",
+        "completed",
+    ]
+    assert any(payload["progress"] == 35 for payload in payloads)
+    assert any(payload["stage"] == "model" for payload in payloads)
+    main._rcm_analysis_jobs.clear()
+
+
+def test_rcm_analysis_job_exposes_failure_and_unknown_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_analysis(*args, **kwargs):
+        raise LLMAnalysisError("模型服务超时")
+
+    monkeypatch.setattr(main, "analyze_rcm", fail_analysis)
+    main._rcm_analysis_jobs.clear()
+
+    async def run_job_flow() -> httpx.Response:
+        submitted = await _request(
+            "POST",
+            "/jobs/rcm-analysis",
+            files={"file": ("controls.xlsx", _workbook_bytes(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+            data={"transcript": "访谈逐字稿"},
+        )
+        job_id = submitted.json()["job_id"]
+        status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        for _ in range(100):
+            if status.json()["status"] == "failed":
+                break
+            await asyncio.sleep(0.01)
+            status = await _request("GET", f"/jobs/rcm-analysis/{job_id}")
+        return status
+
+    status = asyncio.run(run_job_flow())
+
+    assert status.json()["status"] == "failed"
+    assert status.json()["error"] == "模型服务超时"
+    assert asyncio.run(_request("GET", "/jobs/rcm-analysis/missing")).status_code == 404
+    assert asyncio.run(_request("GET", "/jobs/rcm-analysis/missing/events")).status_code == 404
+    main._rcm_analysis_jobs.clear()
 
 
 def test_transcript_correction_endpoint_returns_corrected_segments(

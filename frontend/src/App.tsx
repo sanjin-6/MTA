@@ -1,7 +1,7 @@
 import { AlertCircle, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { analyzeRCM, correctTranscript, exportWorkpaper, previewRCM, transcribeWithProgress } from "./api";
+import { analyzeRCMWithProgress, correctTranscript, exportWorkpaper, previewRCM, transcribeWithProgress } from "./api";
 import { demoAnalysis, demoObjectives, demoSegments, demoSpeakerNames } from "./demoData";
 import StepFourExport from "./components/StepFourExport";
 import StepHeader from "./components/StepHeader";
@@ -9,7 +9,12 @@ import StepOneUpload from "./components/StepOneUpload";
 import StepThreeRcm from "./components/StepThreeRcm";
 import StepTwoTranscript from "./components/StepTwoTranscript";
 import { useAuditStore } from "./store";
-import type { AudioSourceUrl, RCMRowAnalysis, TranscriptSegment } from "./types";
+import type {
+  AudioSourceUrl,
+  RCMAnalysisJob,
+  RCMRowAnalysis,
+  TranscriptSegment,
+} from "./types";
 import { allFindingsConfirmed, buildTranscript } from "./workflow";
 
 const AUDIO_LIMIT = 500 * 1024 * 1024;
@@ -64,6 +69,9 @@ export default function App() {
   const [loadingRCM, setLoadingRCM] = useState(false);
   const [correcting, setCorrecting] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
+  const [analysisJob, setAnalysisJob] = useState<RCMAnalysisJob | null>(null);
+  const [analysisStartedAt, setAnalysisStartedAt] = useState<number | null>(null);
+  const [analysisElapsedSeconds, setAnalysisElapsedSeconds] = useState(0);
   const [exporting, setExporting] = useState(false);
   const [correctionNotice, setCorrectionNotice] = useState("");
   const [exportNotice, setExportNotice] = useState("");
@@ -75,6 +83,15 @@ export default function App() {
   const working = job?.status === "queued" || job?.status === "running";
   const readyToExport = allFindingsConfirmed(analysis, confirmedObjectiveNos);
   const disabled = working || correcting || analyzing || exporting;
+
+  useEffect(() => {
+    if (!analyzing || analysisStartedAt === null) return;
+    const updateElapsed = () =>
+      setAnalysisElapsedSeconds(Math.floor((Date.now() - analysisStartedAt) / 1000));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [analyzing, analysisStartedAt]);
 
   useEffect(() => {
     let mounted = true;
@@ -271,14 +288,24 @@ export default function App() {
     );
     if (!authorized) return;
     setAnalyzing(true);
+    setAnalysisStartedAt(Date.now());
+    setAnalysisElapsedSeconds(0);
+    setAnalysisJob({
+      job_id: "",
+      status: "queued",
+      progress: 0,
+      stage: "queued",
+      message: "正在提交 RCM 诊断任务",
+    });
     setError(null);
     setExportNotice("");
     try {
-      setAnalysis(await analyzeRCM(rcmFile, transcript));
+      setAnalysis(await analyzeRCMWithProgress(rcmFile, transcript, setAnalysisJob));
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
       setAnalyzing(false);
+      setAnalysisStartedAt(null);
     }
   };
 
@@ -434,6 +461,8 @@ export default function App() {
             confirmedObjectiveNos={confirmedObjectiveNos}
             demoMode={demoMode}
             analyzing={analyzing}
+            analysisJob={analysisJob}
+            analysisElapsedSeconds={analysisElapsedSeconds}
             exporting={exporting}
             loadingRCM={loadingRCM}
             onRCMFile={onRCMFile}

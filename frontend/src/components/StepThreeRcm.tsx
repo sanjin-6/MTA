@@ -14,7 +14,12 @@ import {
   Sparkles,
 } from "lucide-react";
 
-import type { RCMObjective, RCMRootAnalysis, RCMRowAnalysis } from "../types";
+import type {
+  RCMAnalysisJob,
+  RCMObjective,
+  RCMRootAnalysis,
+  RCMRowAnalysis,
+} from "../types";
 
 function FindingCard({
   result,
@@ -119,6 +124,8 @@ export default function StepThreeRcm({
   confirmedObjectiveNos,
   demoMode,
   analyzing,
+  analysisJob,
+  analysisElapsedSeconds,
   exporting,
   loadingRCM,
   onRCMFile,
@@ -135,6 +142,8 @@ export default function StepThreeRcm({
   confirmedObjectiveNos: string[];
   demoMode: boolean;
   analyzing: boolean;
+  analysisJob: RCMAnalysisJob | null;
+  analysisElapsedSeconds: number;
   exporting: boolean;
   loadingRCM: boolean;
   onRCMFile: (file: File) => void;
@@ -161,6 +170,43 @@ export default function StepThreeRcm({
           {analyzing ? "正在诊断 RCM…" : demoMode ? "演示结果不可重新分析" : analysis ? "重新分析" : "开始 RCM 缺陷诊断"}
         </button>
       </div>
+
+      {analyzing && analysisJob && (
+        <section
+          className="rounded-2xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm"
+          aria-live="polite"
+          aria-label="RCM 诊断进度"
+        >
+          <div className="flex items-center gap-3">
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-blue-600 text-white">
+              <LoaderCircle className="animate-spin" size={20} />
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-bold text-slate-900">RCM 诊断进行中</h2>
+              <p className="mt-0.5 text-sm text-slate-600">{analysisJob.message}</p>
+            </div>
+            <span className="ml-auto shrink-0 text-sm font-bold text-blue-700">
+              {Math.floor(analysisElapsedSeconds / 60)}:{String(analysisElapsedSeconds % 60).padStart(2, "0")}
+            </span>
+          </div>
+          <div className="mt-4 h-2 overflow-hidden rounded-full bg-blue-100">
+            <div
+              className="h-full rounded-full bg-blue-600 transition-all duration-500"
+              style={{ width: `${Math.max(analysisJob.progress, 8)}%` }}
+            />
+          </div>
+          <p className="mt-3 text-xs leading-5 text-slate-600">
+            {analysisJob.stage === "model"
+              ? "模型正在处理访谈文本，当前阶段可能暂时没有百分比变化；单次请求最长等待 180 秒，超时会显示具体错误。"
+              : "正在准备任务，完成后会自动展示诊断结果。"}
+          </p>
+        </section>
+      )}
+      {!analyzing && analysisJob?.status === "failed" && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm leading-5 text-rose-800">
+          <strong>RCM 诊断未完成：</strong>{analysisJob.error || analysisJob.message}
+        </div>
+      )}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
