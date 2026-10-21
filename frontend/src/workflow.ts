@@ -1,4 +1,88 @@
-import type { TranscriptSegment } from "./types";
+import type { RCMObjective, RCMRowAnalysis, TranscriptSegment } from "./types";
+
+export type RcmStatusFilter = "all" | "diagnosed" | "compliant" | "risk" | "pending";
+
+export function hasRcmClassification(result: RCMRowAnalysis): boolean {
+  return Boolean(
+    result.current_control_activities ||
+    result.control_frequency ||
+    result.walkthrough_document ||
+    result.control_gap ||
+    result.deficiency ||
+    result.reference ||
+    result.updated_status ||
+    result.change_type ||
+    result.is_deficiency,
+  );
+}
+
+export function summarizeRcm(
+  objectives: RCMObjective[],
+  results: RCMRowAnalysis[],
+) {
+  const byId = new Map(results.map((result) => [result.objective_no, result]));
+  let diagnosed = 0;
+  let compliant = 0;
+  let risks = 0;
+  for (const objective of objectives) {
+    const result = byId.get(objective.objective_no);
+    if (!result || !hasRcmClassification(result)) continue;
+    diagnosed += 1;
+    if (hasRcmClassification(result)) {
+      if (result.is_deficiency) risks += 1;
+      else compliant += 1;
+    }
+  }
+  return {
+    total: objectives.length,
+    diagnosed,
+    compliant,
+    risks,
+    pending: objectives.length - diagnosed,
+  };
+}
+
+export function filterRcmObjectives(
+  objectives: RCMObjective[],
+  results: RCMRowAnalysis[],
+  query: string,
+  status: RcmStatusFilter,
+): RCMObjective[] {
+  const byId = new Map(results.map((result) => [result.objective_no, result]));
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  return objectives.filter((objective) => {
+    const result = byId.get(objective.objective_no);
+    const matchesQuery = !normalizedQuery || [
+      objective.objective_no,
+      objective.control_objective,
+      objective.key_procedure,
+      result?.current_control_activities ?? "",
+      result?.control_gap ?? "",
+      result?.deficiency ?? "",
+      result?.change_type ?? "",
+      result?.validation_warning ?? "",
+      ...(result?.evidence ?? []).flatMap((evidence) => [
+        evidence.source_name ?? "",
+        evidence.speaker ?? "",
+        evidence.quote ?? "",
+      ]),
+    ].some((value) => value.toLocaleLowerCase().includes(normalizedQuery));
+    if (!matchesQuery) return false;
+    const classified = result ? hasRcmClassification(result) : false;
+    switch (status) {
+      case "diagnosed":
+        return Boolean(result && classified);
+      case "compliant":
+        return Boolean(result && classified && !result.is_deficiency);
+      case "risk":
+        return Boolean(result && classified && result.is_deficiency);
+      case "pending":
+        return !result || !classified;
+      default:
+        return true;
+    }
+  });
+}
 
 export function formatTimestamp(seconds: number): string {
   const value = Math.max(0, Math.floor(seconds));

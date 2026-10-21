@@ -490,6 +490,8 @@ export default function App() {
           <StepThreeRcm
             rcmFile={rcmFile}
             historicalRcmFile={historicalRcmFile}
+            audioSources={audioSourceUrls}
+            speakerNames={speakerNames}
             objectives={objectives}
             analysis={analysis}
             demoMode={demoMode}

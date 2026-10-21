@@ -4,9 +4,11 @@ import {
   buildTranscript,
   clampPlaybackTime,
   evidenceContext,
+  filterRcmObjectives,
   formatTimestamp,
+  summarizeRcm,
 } from "./workflow";
-import type { TranscriptSegment } from "./types";
+import type { RCMObjective, RCMRowAnalysis, TranscriptSegment } from "./types";
 
 const segments: TranscriptSegment[] = [
   { start: 12.4, end: 15.9, speaker_id: "Speaker 0", text: "  请提供审批记录。 " },
@@ -16,6 +18,82 @@ const segments: TranscriptSegment[] = [
 describe("transcript workflow", () => {
   it("formats precise hour, minute, and second timestamps", () => {
     expect(formatTimestamp(3661.9)).toBe("01:01:01");
+  });
+
+  describe("RCM overview", () => {
+    const objectives: RCMObjective[] = [
+      { objective_no: "B1", control_objective: "资金审批", key_procedure: "月度复核", worksheet_row: 2 },
+      { objective_no: "B2", control_objective: "付款授权", key_procedure: "审批检查", worksheet_row: 3 },
+      { objective_no: "B3", control_objective: "职责分离", key_procedure: "权限检查", worksheet_row: 4 },
+    ];
+    const results: RCMRowAnalysis[] = [
+      {
+        objective_no: "B1",
+        current_control_activities: "每月复核",
+        control_frequency: "每月",
+        walkthrough_document: "",
+        control_gap: "",
+        deficiency: "",
+        is_deficiency: false,
+        reference: "",
+        evidence: [],
+      },
+      {
+        objective_no: "B2",
+        current_control_activities: "未经审批付款",
+        control_frequency: "",
+        walkthrough_document: "",
+        control_gap: "缺少审批",
+        deficiency: "付款未经授权",
+        is_deficiency: true,
+        reference: "",
+        evidence: [],
+      },
+      {
+        objective_no: "B3",
+        current_control_activities: "",
+        control_frequency: "",
+        walkthrough_document: "",
+        control_gap: "",
+        deficiency: "",
+        is_deficiency: false,
+        reference: "",
+        evidence: [],
+        validation_warning: "没有可用证据",
+      },
+    ];
+
+    it("summarizes diagnosed, compliant, risk, and pending control objectives", () => {
+      expect(summarizeRcm(objectives, results)).toEqual({
+        total: 3,
+        diagnosed: 2,
+        compliant: 1,
+        risks: 1,
+        pending: 1,
+      });
+    });
+
+    it("filters control objectives by searchable fields and status", () => {
+      expect(filterRcmObjectives(objectives, results, "月度", "compliant").map((item) => item.objective_no))
+        .toEqual(["B1"]);
+      expect(filterRcmObjectives(objectives, results, "", "risk").map((item) => item.objective_no))
+        .toEqual(["B2"]);
+      expect(filterRcmObjectives(objectives, results, "", "pending").map((item) => item.objective_no))
+        .toEqual(["B3"]);
+      const evidenceResults: RCMRowAnalysis[] = [{
+        ...results[0],
+        evidence: [{
+          source_id: "recording-1",
+          source_name: "访谈录音.wav",
+          start: 1,
+          end: 2,
+          speaker: "财务经理",
+          quote: "每月执行复核",
+        }],
+      }];
+      expect(filterRcmObjectives(objectives, evidenceResults, "财务经理", "all").map((item) => item.objective_no))
+        .toEqual(["B1"]);
+    });
   });
 
   it("keeps evidence playback within the dialogue context interval", () => {

@@ -2,26 +2,194 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  AudioLines,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
+  Clock3,
   FileSpreadsheet,
   History,
+  Headphones,
   LoaderCircle,
+  Pause,
+  Play,
   RefreshCw,
+  Search,
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
+import { useRef, useState } from "react";
 
 import type {
+  AudioSourceUrl,
   RCMAnalysisJob,
   RCMObjective,
   RCMRootAnalysis,
   RCMRowAnalysis,
 } from "../types";
+import {
+  filterRcmObjectives,
+  formatTimestamp,
+  hasRcmClassification,
+  summarizeRcm,
+  type RcmStatusFilter,
+} from "../workflow";
+
+function EvidenceItem({
+  evidence,
+  audioSources,
+  speakerNames,
+}: {
+  evidence: RCMRowAnalysis["evidence"][number];
+  audioSources: AudioSourceUrl[];
+  speakerNames: Record<string, string>;
+}) {
+  const source = audioSources.find((item) => item.source_id === evidence.source_id);
+  const [playing, setPlaying] = useState(false);
+  const [playError, setPlayError] = useState("");
+  const audioRef = useRef<HTMLAudioElement>(null);
+
+  const beginPlayback = (audio: HTMLAudioElement) => {
+    audio.currentTime = evidence.start;
+    void audio.play().then(() => setPlaying(true)).catch(() => {
+      setPlaying(false);
+      setPlayError("录音无法播放，请检查浏览器权限或音频格式。");
+    });
+  };
+
+  const playEvidence = () => {
+    const audio = audioRef.current;
+    if (!audio || !source) return;
+    setPlayError("");
+    if (playing) {
+      audio.pause();
+      setPlaying(false);
+      return;
+    }
+    if (audio.readyState < HTMLMediaElement.HAVE_METADATA) {
+      audio.addEventListener("loadedmetadata", () => beginPlayback(audio), { once: true });
+      audio.load();
+    } else {
+      beginPlayback(audio);
+    }
+  };
+
+  const start = formatTimestamp(evidence.start).slice(3);
+  const end = formatTimestamp(evidence.end).slice(3);
+  const speaker = evidence.speaker
+    ? speakerNames[evidence.speaker] || evidence.speaker
+    : "未标注说话人";
+
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="flex items-center gap-1.5 break-all text-xs font-semibold text-blue-800">
+            <AudioLines size={14} className="shrink-0" />
+            {source?.file.name || evidence.source_name || evidence.source_id}
+          </p>
+          <p className="mt-1 flex items-center gap-1 text-[11px] text-slate-500">
+            <Clock3 size={12} /> {start} - {end} · {speaker}
+          </p>
+          <blockquote className="mt-2 border-l-2 border-blue-200 pl-2 text-xs leading-5 text-slate-700">
+            {evidence.quote ? `“${evidence.quote}”` : "未提供引用原文"}
+          </blockquote>
+          {playError && <p role="alert" className="mt-1 text-[11px] text-rose-700">{playError}</p>}
+        </div>
+        {source ? (
+          <>
+            <button
+              type="button"
+              onClick={playEvidence}
+              aria-label={`${playing ? "暂停" : "试听"} ${source.file.name} ${start}-${end}`}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+            >
+              {playing ? <Pause size={13} /> : <Play size={13} />}
+              {playing ? "暂停" : "试听"}
+            </button>
+            <audio
+              ref={audioRef}
+              preload="metadata"
+              src={source.url}
+              className="sr-only"
+              onTimeUpdate={(event) => {
+                if (event.currentTarget.currentTime >= evidence.end) {
+                  event.currentTarget.pause();
+                  setPlaying(false);
+                }
+              }}
+              onEnded={() => setPlaying(false)}
+            />
+          </>
+        ) : (
+          <span className="text-[11px] text-slate-400">当前录音未载入</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function EvidenceChain({
+  result,
+  audioSources,
+  speakerNames,
+}: {
+  result?: RCMRowAnalysis;
+  audioSources: AudioSourceUrl[];
+  speakerNames: Record<string, string>;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const evidence = result?.evidence ?? [];
+  if (!evidence.length) {
+    return (
+      <span className={result?.validation_warning ? "text-xs font-semibold text-rose-700" : "text-xs text-slate-400"}>
+        {result?.validation_warning || "暂无可播放录音证据"}
+      </span>
+    );
+  }
+
+  const sourceCount = new Set(evidence.map((item) => item.source_id)).size;
+  return (
+    <div className="min-w-[260px] space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2 py-1 text-[11px] font-semibold text-blue-800">
+          <Headphones size={12} /> 命中 {sourceCount} 段录音 / {evidence.length} 处对话
+        </span>
+        {evidence.length > 1 && (
+          <button
+            type="button"
+            onClick={() => setExpanded((value) => !value)}
+            aria-expanded={expanded}
+            className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900"
+          >
+            {expanded ? "收起" : `展开全部 (${evidence.length})`}
+            {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          </button>
+        )}
+      </div>
+      <EvidenceItem
+        evidence={evidence[0]}
+        audioSources={audioSources}
+        speakerNames={speakerNames}
+      />
+      {expanded && evidence.slice(1).map((item, index) => (
+        <EvidenceItem
+          key={`${item.source_id}-${item.start}-${item.end}-${index}`}
+          evidence={item}
+          audioSources={audioSources}
+          speakerNames={speakerNames}
+        />
+      ))}
+    </div>
+  );
+}
 
 export default function StepThreeRcm({
   rcmFile,
   historicalRcmFile,
+  audioSources,
+  speakerNames,
   objectives,
   analysis,
   demoMode,
@@ -39,6 +207,8 @@ export default function StepThreeRcm({
 }: {
   rcmFile: File | null;
   historicalRcmFile: File | null;
+  audioSources: AudioSourceUrl[];
+  speakerNames: Record<string, string>;
   objectives: RCMObjective[];
   analysis: RCMRootAnalysis | null;
   demoMode: boolean;
@@ -55,19 +225,16 @@ export default function StepThreeRcm({
   onNext: () => void;
 }) {
   const results = analysis?.results ?? [];
-  const hasClassification = (result: RCMRowAnalysis) => Boolean(
-    result.current_control_activities ||
-    result.control_frequency ||
-    result.walkthrough_document ||
-    result.control_gap ||
-    result.deficiency ||
-    result.reference ||
-    result.updated_status ||
-    result.change_type ||
-    result.is_deficiency,
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<RcmStatusFilter>("all");
+  const summary = summarizeRcm(objectives, results);
+  const visibleObjectives = filterRcmObjectives(
+    objectives,
+    results,
+    searchQuery,
+    statusFilter,
   );
-  const classifiedResults = results.filter(hasClassification);
-  const defects = classifiedResults.filter((result) => result.is_deficiency).length;
+  const resultById = new Map(results.map((result) => [result.objective_no, result]));
 
   return (
     <div className="space-y-6">
@@ -87,6 +254,23 @@ export default function StepThreeRcm({
           {analyzing ? "正在诊断 RCM…" : demoMode ? "演示结果不可重新分析" : analysis ? "重新分析" : "开始 RCM 诊断"}
         </button>
       </div>
+
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="RCM 诊断关键指标">
+        {[
+          { label: "总控制目标数", value: summary.total, icon: FileSpreadsheet, tone: "text-slate-900", tile: "bg-slate-100 text-slate-600" },
+          { label: "已诊断完成", value: `${summary.diagnosed} / ${summary.total}`, icon: CheckCircle2, tone: "text-blue-700", tile: "bg-blue-50 text-blue-700" },
+          { label: "合规有效数", value: summary.compliant, icon: CheckCircle2, tone: "text-emerald-700", tile: "bg-emerald-50 text-emerald-700" },
+          { label: "存在缺陷 / 风险数", value: summary.risks, icon: AlertTriangle, tone: "text-rose-700", tile: "bg-rose-50 text-rose-700" },
+        ].map(({ label, value, icon: Icon, tone, tile }) => (
+          <article key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-500">{label}</span>
+              <span className={`grid h-8 w-8 place-items-center rounded-lg ${tile}`}><Icon size={16} /></span>
+            </div>
+            <p className={`mt-2 text-2xl font-bold tabular-nums ${tone}`}>{value}</p>
+          </article>
+        ))}
+      </section>
 
       {analyzing && analysisJob && (
         <section className="rounded-2xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm" aria-live="polite" aria-label="RCM 诊断进度">
@@ -204,32 +388,97 @@ export default function StepThreeRcm({
             <p className="text-xs font-bold uppercase tracking-wide text-blue-700">ANALYSIS STATUS</p>
             <h2 className="mt-1 font-bold text-slate-900">诊断概览</h2>
           </div>
-          <span className="text-xs text-slate-500">{objectives.length} 项控制目标 · {classifiedResults.length} 项已归类</span>
+          <span className="text-xs text-slate-500">{summary.total} 项控制目标 · {summary.diagnosed} 项已诊断</span>
+        </div>
+        <div className="mt-4 flex flex-col gap-3 sm:flex-row">
+          <label className="relative min-w-0 flex-1">
+            <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="搜索编号、控制目标或诊断内容"
+              aria-label="搜索控制目标"
+              className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-xs font-semibold text-slate-600">
+            状态筛选
+            <select
+              value={statusFilter}
+              onChange={(event) => setStatusFilter(event.target.value as RcmStatusFilter)}
+              aria-label="按诊断状态筛选"
+              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-normal text-slate-700 outline-none focus:border-blue-400 focus:ring-2 focus:ring-blue-100"
+            >
+              <option value="all">全部状态</option>
+              <option value="diagnosed">已诊断</option>
+              <option value="compliant">合规有效</option>
+              <option value="risk">存在缺陷 / 风险</option>
+              <option value="pending">待诊断</option>
+            </select>
+          </label>
         </div>
         {objectives.length ? (
           <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[520px] border-collapse text-left text-sm">
-              <thead><tr className="bg-slate-100 text-xs text-slate-600"><th className="px-3 py-2">目标编号</th><th className="px-3 py-2">控制目标</th><th className="px-3 py-2">诊断状态</th><th className="px-3 py-2">结果</th></tr></thead>
+            <table className="w-full min-w-[1000px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="bg-slate-100 text-xs text-slate-600">
+                  <th className="px-3 py-3">编号</th>
+                  <th className="min-w-56 px-3 py-3">控制目标详情</th>
+                  <th className="min-w-[360px] px-3 py-3">关联证据链（多音频溯源）</th>
+                  <th className="px-3 py-3">变更</th>
+                  <th className="px-3 py-3">审计结论</th>
+                </tr>
+              </thead>
               <tbody>
-                {objectives.map((objective) => {
-                  const result = results.find((item) => item.objective_no === objective.objective_no);
+                {visibleObjectives.map((objective) => {
+                  const result = resultById.get(objective.objective_no);
+                  const classified = result ? hasRcmClassification(result) : false;
                   return (
-                    <tr key={objective.objective_no} className="border-t border-slate-200">
-                      <td className="px-3 py-2 font-semibold text-blue-800">{objective.objective_no}</td>
-                      <td className="px-3 py-2 text-slate-700">{objective.control_objective}</td>
-                      <td className={`px-3 py-2 ${result?.validation_warning ? "font-semibold text-rose-700" : ""}`}>
-                        {result?.validation_warning ? "证据校验未通过" : result && hasClassification(result) ? "已归类" : analysis ? "无证据，未归类" : "待诊断"}
+                  <tr key={objective.objective_no} className="border-t border-slate-200 align-top hover:bg-slate-50/70">
+                      <td className="px-3 py-4 font-bold text-blue-800">{objective.objective_no}</td>
+                      <td className="px-3 py-4">
+                        <p className="font-semibold leading-5 text-slate-800">{objective.control_objective}</p>
+                        {objective.key_procedure && <p className="mt-1 text-xs leading-5 text-slate-500">{objective.key_procedure}</p>}
                       </td>
-                      <td className="px-3 py-2">
-                        {result?.validation_warning
-                          ? <span className="text-xs font-semibold text-rose-700">{result.validation_warning}</span>
-                          : result && hasClassification(result)
-                          ? <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${result.is_deficiency ? "text-rose-700" : "text-emerald-700"}`}>{result.is_deficiency ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />}{result.is_deficiency ? "识别到缺陷" : "未识别到明确缺陷"}</span>
-                          : <Circle size={14} className="text-slate-300" />}
+                      <td className="px-3 py-3">
+                        <EvidenceChain result={result} audioSources={audioSources} speakerNames={speakerNames} />
+                      </td>
+                      <td className="px-3 py-4">
+                        {result?.change_type === "新增缺陷" && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-purple-200 bg-purple-50 px-2 py-1 text-[11px] font-bold text-purple-800">
+                            <Sparkles size={12} />新增风险
+                          </span>
+                        )}
+                        {result?.change_type === "状态修正" && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-800">
+                            <AlertTriangle size={12} />状态修正
+                          </span>
+                        )}
+                        {!result?.change_type && <span className="text-xs text-slate-300">—</span>}
+                      </td>
+                      <td className="px-3 py-4">
+                        {result?.validation_warning ? (
+                          <span className="inline-flex max-w-44 items-start gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-semibold leading-4 text-amber-800">
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />无有效证据
+                          </span>
+                        ) : result && classified ? (
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-bold ${result.is_deficiency ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
+                            {result.is_deficiency ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />}
+                            {result.is_deficiency ? "存在缺陷" : "有效"}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-500">
+                            <Circle size={12} />{analysis ? "无证据，未归类" : "待诊断"}
+                          </span>
+                        )}
                       </td>
                     </tr>
                   );
                 })}
+                {!visibleObjectives.length && (
+                  <tr><td colSpan={5} className="px-4 py-10 text-center text-sm text-slate-500">没有符合搜索和状态筛选条件的控制目标。</td></tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -242,8 +491,8 @@ export default function StepThreeRcm({
         )}
         {analysis && (
           <div className="mt-4 flex flex-wrap gap-5 border-t border-slate-100 pt-4 text-sm">
-            <span>已归类 <strong className="text-slate-900">{classifiedResults.length}</strong> 项</span>
-            <span>识别到缺陷 <strong className="text-rose-700">{defects}</strong> 项</span>
+            <span>已归类 <strong className="text-slate-900">{summary.diagnosed}</strong> 项</span>
+            <span>识别到缺陷 <strong className="text-rose-700">{summary.risks}</strong> 项</span>
             <span className="text-slate-500">AI 结果为分析建议，可在溯源页编辑或删除，无需逐项确认。</span>
           </div>
         )}
