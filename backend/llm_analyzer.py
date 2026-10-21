@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
 
 from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
@@ -35,6 +35,8 @@ _TRANSCRIPT_LINE_PATTERN = re.compile(
 LLM_ANALYSIS_TIMEOUT_SECONDS = 180
 LLM_CONNECTION_RETRY_ATTEMPTS = 2
 LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS = 1
+LLM_STREAM_RETRY_ATTEMPTS = 2
+LLM_STREAM_RETRY_BASE_DELAY_SECONDS = 1
 TRANSCRIPT_CHUNK_MAX_CHARS = 3000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
 OBJECTIVES_PER_ANALYSIS_REQUEST = 2
@@ -94,6 +96,22 @@ def _request_error_message(provider: str, status_code: int) -> str:
         f"{provider} rejected the analysis request (HTTP {status_code}). "
         "Check model and request configuration."
     )
+
+
+def _stream_error_details(exc: APIError) -> tuple[str, str, str, str, str]:
+    body = exc.body if isinstance(exc.body, dict) else {}
+    code = str(exc.code or body.get("code") or "")
+    error_type = str(exc.type or body.get("type") or "")
+    param = str(exc.param or body.get("param") or "")
+    request_id = str(body.get("request_id") or body.get("requestId") or "")
+    message = str(exc.message or "")
+    message = re.sub(
+        r"(?i)\b(api[_ -]?key|authorization|bearer)\b\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
+        message,
+    )
+    message = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED]", message)
+    return code[:100], error_type[:100], param[:100], request_id[:120], message[:300]
 
 
 def _client_settings() -> tuple[str, str, str | None, str]:
@@ -625,25 +643,49 @@ def _analyze_rcm_batch(
             with _LLM_REQUEST_SEMAPHORE:
                 return unthrottled_request_analysis()
 
-        for attempt in range(LLM_CONNECTION_RETRY_ATTEMPTS + 1):
-            try:
-                analysis = request_analysis()
-                break
-            except APITimeoutError:
-                raise
-            except APIConnectionError as exc:
-                if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
+        def request_analysis_with_retries() -> RCMRootAnalysis | None:
+            max_attempts = max(LLM_CONNECTION_RETRY_ATTEMPTS, LLM_STREAM_RETRY_ATTEMPTS) + 1
+            for attempt in range(max_attempts):
+                try:
+                    return request_analysis()
+                except APITimeoutError:
                     raise
-                delay = LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                logger.warning(
-                    "%s analysis connection failed (attempt %d/%d); retrying in %d seconds (%s).",
-                    provider,
-                    attempt + 1,
-                    LLM_CONNECTION_RETRY_ATTEMPTS + 1,
-                    delay,
-                    type(exc).__name__,
-                )
-                time.sleep(delay)
+                except APIStatusError:
+                    raise
+                except APIConnectionError as exc:
+                    if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
+                        raise
+                    delay = LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+                    logger.warning(
+                        "%s analysis connection failed (attempt %d/%d); retrying in %d seconds (%s).",
+                        provider,
+                        attempt + 1,
+                        LLM_CONNECTION_RETRY_ATTEMPTS + 1,
+                        delay,
+                        type(exc).__name__,
+                    )
+                    time.sleep(delay)
+                except APIError as exc:
+                    if attempt >= LLM_STREAM_RETRY_ATTEMPTS:
+                        raise
+                    delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+                    code, error_type, param, request_id, _ = _stream_error_details(exc)
+                    logger.warning(
+                        "%s streaming response reported an error; retrying in %d seconds "
+                        "(attempt %d/%d, code=%s, type=%s, param=%s, request_id=%s).",
+                        provider,
+                        delay,
+                        attempt + 1,
+                        LLM_STREAM_RETRY_ATTEMPTS + 1,
+                        code or "unknown",
+                        error_type or "unknown",
+                        param or "unknown",
+                        request_id or "unknown",
+                    )
+                    time.sleep(delay)
+            raise AssertionError("The model request retry loop exited without a result.")
+
+        analysis = request_analysis_with_retries()
         if analysis is not None:
             try:
                 _validate_analysis(analysis, objectives, transcript)
@@ -673,7 +715,7 @@ def _analyze_rcm_batch(
                         },
                     ]
                 )
-                analysis = request_analysis()
+                analysis = request_analysis_with_retries()
                 if analysis is not None:
                     try:
                         _validate_analysis(analysis, objectives, transcript)
@@ -724,6 +766,32 @@ def _analyze_rcm_batch(
             f"The {provider} analysis request could not connect after "
             f"{LLM_CONNECTION_RETRY_ATTEMPTS + 1} attempts. Check network access "
             "and service availability."
+        ) from exc
+    except APIError as exc:
+        code, error_type, param, request_id, message = _stream_error_details(exc)
+        logger.error(
+            "%s streaming response failed after %d attempts "
+            "(code=%s, type=%s, param=%s, request_id=%s): %s",
+            provider,
+            LLM_STREAM_RETRY_ATTEMPTS + 1,
+            code or "unknown",
+            error_type or "unknown",
+            param or "unknown",
+            request_id or "unknown",
+            message or "no provider message",
+        )
+        details = []
+        if code:
+            details.append(f"code={code}")
+        if error_type:
+            details.append(f"type={error_type}")
+        if request_id:
+            details.append(f"request_id={request_id}")
+        if message:
+            details.append(message)
+        detail_text = "；".join(details) if details else "服务未提供可识别的错误详情"
+        raise LLMAnalysisError(
+            f"{provider} 流式响应返回错误（已重试 {LLM_STREAM_RETRY_ATTEMPTS} 次）：{detail_text}"
         ) from exc
     except OpenAIError as exc:
         logger.error("%s analysis request failed (%s).", provider, type(exc).__name__)

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from openai import APIConnectionError, APIStatusError, APITimeoutError
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
 
 from backend import llm_analyzer
 from backend.llm_analyzer import (
@@ -445,6 +445,93 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
     assert "繁体中文" in captured["messages"][1]["content"]
     assert "每个有归类内容的控制目标至少要有一段与该目标相关" in captured["messages"][1]["content"]
+
+
+def test_qwen_stream_api_error_is_retried_and_diagnostics_are_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer.time, "sleep", lambda _: None)
+    calls = 0
+    response = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+    stream_error = APIError(
+        "temporary server failure",
+        httpx.Request("POST", "https://example.test/v1/chat/completions"),
+        body={"code": "InternalError", "type": "server_error", "request_id": "req-123"},
+    )
+
+    class ErrorStream(_FakeCompletionStream):
+        def __iter__(self):
+            raise stream_error
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ErrorStream("")
+        return _FakeCompletionStream(response)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([_objective("1")], "访谈逐字稿")
+
+    assert calls == 2
+    assert analysis.results[0].objective_no == "1"
+    assert "retrying" in caplog.text
+    assert "InternalError" in caplog.text
+
+
+def test_qwen_stream_api_error_exposes_safe_provider_details_after_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer.time, "sleep", lambda _: None)
+    calls = 0
+    stream_error = APIError(
+        "Authorization: Bearer sk-very-secret-token",
+        httpx.Request("POST", "https://example.test/v1/chat/completions"),
+        body={"code": "InternalError", "type": "server_error", "request_id": "req-456"},
+    )
+
+    class ErrorStream(_FakeCompletionStream):
+        def __iter__(self):
+            raise stream_error
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return ErrorStream("")
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    with pytest.raises(LLMAnalysisError, match="code=InternalError") as exc_info:
+        analyze_rcm([_objective("1")], "访谈逐字稿")
+
+    assert calls == llm_analyzer.LLM_STREAM_RETRY_ATTEMPTS + 1
+    assert "req-456" in str(exc_info.value)
+    assert "Authorization=[REDACTED]" in str(exc_info.value)
+    assert "sk-very-secret-token" not in str(exc_info.value)
+    assert "sk-very-secret-token" not in caplog.text
 
 
 def test_cached_analysis_skips_repeat_model_request(
