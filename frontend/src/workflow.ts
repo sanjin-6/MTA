@@ -1,6 +1,6 @@
 import type { RCMObjective, RCMRowAnalysis, TranscriptSegment } from "./types";
 
-export type RcmStatusFilter = "all" | "diagnosed" | "compliant" | "risk" | "pending";
+export type RcmStatusFilter = "all" | "diagnosed" | "compliant" | "risk" | "unassessed" | "pending";
 
 export function hasRcmClassification(result: RCMRowAnalysis): boolean {
   return Boolean(
@@ -16,6 +16,15 @@ export function hasRcmClassification(result: RCMRowAnalysis): boolean {
   );
 }
 
+export function isRcmDefectAssessmentPending(result: RCMRowAnalysis): boolean {
+  return Boolean(
+    hasRcmClassification(result) &&
+    !result.is_deficiency &&
+    !(result.control_frequency ?? "").trim() &&
+    !(result.updated_status ?? "").trim(),
+  );
+}
+
 export function summarizeRcm(
   objectives: RCMObjective[],
   results: RCMRowAnalysis[],
@@ -28,10 +37,8 @@ export function summarizeRcm(
     const result = byId.get(objective.objective_no);
     if (!result || !hasRcmClassification(result)) continue;
     diagnosed += 1;
-    if (hasRcmClassification(result)) {
-      if (result.is_deficiency) risks += 1;
-      else compliant += 1;
-    }
+    if (result.is_deficiency) risks += 1;
+    else if (!isRcmDefectAssessmentPending(result)) compliant += 1;
   }
   return {
     total: objectives.length,
@@ -73,9 +80,11 @@ export function filterRcmObjectives(
       case "diagnosed":
         return Boolean(result && classified);
       case "compliant":
-        return Boolean(result && classified && !result.is_deficiency);
+        return Boolean(result && classified && !result.is_deficiency && !isRcmDefectAssessmentPending(result));
       case "risk":
         return Boolean(result && classified && result.is_deficiency);
+      case "unassessed":
+        return Boolean(result && classified && isRcmDefectAssessmentPending(result));
       case "pending":
         return !result || !classified;
       default:

@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 
 import type { RCMObjective, RCMRootAnalysis } from "../types";
+import { isRcmDefectAssessmentPending } from "../workflow";
 
 function changeTypeClass(changeType: string | undefined): string {
   if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
@@ -109,7 +110,19 @@ export default function StepFourExport({
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_frequency || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.walkthrough_document || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_gap || "—"}</td>
-                  <td className={`border-b border-slate-100 px-3 py-3 font-medium ${result.is_deficiency ? "text-rose-800" : "text-emerald-800"}`}>{result.is_deficiency ? result.deficiency || "识别到缺陷" : "未识别到明确缺陷"}</td>
+                  <td className={`border-b border-slate-100 px-3 py-3 font-medium ${
+                    result.is_deficiency
+                      ? "text-rose-800"
+                      : isRcmDefectAssessmentPending(result)
+                        ? "text-amber-800"
+                        : "text-emerald-800"
+                  }`}>
+                    {result.is_deficiency
+                      ? result.deficiency || "识别到缺陷"
+                      : isRcmDefectAssessmentPending(result)
+                        ? "频率未提及，未判断缺陷"
+                        : "未识别到明确缺陷"}
+                  </td>
                   <td className="border-b border-slate-100 px-3 py-3">
                     {result.evidence.length
                       ? result.evidence.map((evidence, index) => (

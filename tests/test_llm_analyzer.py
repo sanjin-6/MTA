@@ -12,6 +12,7 @@ from backend.llm_analyzer import (
     _build_analysis_prompt,
     _client_settings,
     _merge_change_type,
+    _merge_analysis_rows,
     _validate_analysis,
     analyze_rcm,
 )
@@ -248,6 +249,72 @@ def test_rejects_classified_findings_without_playable_evidence() -> None:
         )
 
 
+def test_allows_one_relevant_evidence_item_to_support_multiple_finding_fields() -> None:
+    objective = _objective("1")
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每月完成对账",
+                    "control_frequency": "每月",
+                    "control_gap": "对账后未说明复核处理",
+                    "walkthrough_document": "访谈说明每月对账流程",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=4,
+                            quote="每月完成对账",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(
+        analysis,
+        [objective],
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成对账",
+    )
+
+    assert validated.results[0].control_gap == "对账后未说明复核处理"
+
+
+def test_merge_does_not_judge_deficiency_when_interview_frequency_is_unknown() -> None:
+    result = _result("1").model_copy(
+        update={
+            "current_control_activities": "按实际需要处理付款",
+            "control_frequency": "访谈未提及控制频率",
+            "control_gap": "访谈未说明审批步骤",
+            "deficiency": "未执行审批",
+            "is_deficiency": True,
+            "updated_status": "缺陷",
+            "change_type": "新增缺陷",
+            "evidence": [
+                EvidenceReference(
+                    source_id="recording-1",
+                    start=1,
+                    end=4,
+                    quote="按实际需要处理付款",
+                )
+            ],
+        }
+    )
+
+    merged = _merge_analysis_rows(_objective("1"), [result])
+
+    assert merged.current_control_activities == "按实际需要处理付款"
+    assert merged.control_gap == "访谈未说明审批步骤"
+    assert merged.control_frequency == ""
+    assert merged.deficiency == ""
+    assert merged.is_deficiency is False
+    assert merged.updated_status == ""
+    assert merged.change_type == ""
+    assert len(merged.evidence) == 1
+
+
 def test_rejects_classified_findings_without_a_transcript() -> None:
     objective = RCMObjective(
         objective_no="1",
@@ -371,11 +438,13 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"is_deficiency":false' in captured["messages"][1]["content"]
     assert '"source_name":"file name from transcript"' in captured["messages"][1]["content"]
     assert "访谈逐字稿" in captured["messages"][1]["content"]
-    assert "未提及、证据不足或无法核实本身判为缺陷" in captured["messages"][1]["content"]
+    assert "访谈未提及、证据不足或无法核实本身不得判为缺陷" in captured["messages"][1]["content"]
+    assert "不得作缺陷/合规判定" in captured["messages"][1]["content"]
+    assert "不要求每个字段各自对应专属" in captured["messages"][1]["content"]
     assert "全部填空字串" in captured["messages"][1]["content"]
     assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
     assert "繁体中文" in captured["messages"][1]["content"]
-    assert "任何非空控制活动" in captured["messages"][1]["content"]
+    assert "每个有归类内容的控制目标至少要有一段与该目标相关" in captured["messages"][1]["content"]
 
 
 def test_cached_analysis_skips_repeat_model_request(
@@ -805,6 +874,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
                 _result("1").model_copy(
                     update={
                         "current_control_activities": "第一段描述的审批流程",
+                        "control_frequency": "每月",
                         "walkthrough_document": "第一段流程摘要",
                         "deficiency": "无",
                         "evidence": [
@@ -1142,6 +1212,8 @@ def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript
 
     assert "增量更新与重新归类" in prompt
     assert "不得把历史结论当作新访谈证据" in prompt
+    assert "访谈未说明实际控制频率时，不得作缺陷/合规判定" in prompt
+    assert "不要求受访者直接承认失败" in prompt
     assert "<historical_rcm>" in prompt
     assert "<interview_transcript>" in prompt
 

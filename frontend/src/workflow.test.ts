@@ -8,6 +8,7 @@ import {
   filterRcmObjectives,
   formatClipTimestamp,
   formatTimestamp,
+  isRcmDefectAssessmentPending,
   summarizeRcm,
 } from "./workflow";
 import type { RCMObjective, RCMRowAnalysis, TranscriptSegment } from "./types";
@@ -41,6 +42,7 @@ describe("transcript workflow", () => {
       { objective_no: "B1", control_objective: "资金审批", key_procedure: "月度复核", worksheet_row: 2 },
       { objective_no: "B2", control_objective: "付款授权", key_procedure: "审批检查", worksheet_row: 3 },
       { objective_no: "B3", control_objective: "职责分离", key_procedure: "权限检查", worksheet_row: 4 },
+      { objective_no: "B4", control_objective: "银行对账", key_procedure: "及时对账", worksheet_row: 5 },
     ];
     const results: RCMRowAnalysis[] = [
       {
@@ -57,7 +59,7 @@ describe("transcript workflow", () => {
       {
         objective_no: "B2",
         current_control_activities: "未经审批付款",
-        control_frequency: "",
+        control_frequency: "每笔付款",
         walkthrough_document: "",
         control_gap: "缺少审批",
         deficiency: "付款未经授权",
@@ -77,12 +79,29 @@ describe("transcript workflow", () => {
         evidence: [],
         validation_warning: "没有可用证据",
       },
+      {
+        objective_no: "B4",
+        current_control_activities: "访谈说明进行银行对账",
+        control_frequency: "",
+        walkthrough_document: "访谈说明对账流程",
+        control_gap: "",
+        deficiency: "",
+        is_deficiency: false,
+        reference: "",
+        evidence: [{
+          source_id: "recording-1",
+          source_name: "访谈录音.wav",
+          start: 10,
+          end: 12,
+          quote: "进行银行对账",
+        }],
+      },
     ];
 
     it("summarizes diagnosed, compliant, risk, and pending control objectives", () => {
       expect(summarizeRcm(objectives, results)).toEqual({
-        total: 3,
-        diagnosed: 2,
+        total: 4,
+        diagnosed: 3,
         compliant: 1,
         risks: 1,
         pending: 1,
@@ -96,6 +115,9 @@ describe("transcript workflow", () => {
         .toEqual(["B2"]);
       expect(filterRcmObjectives(objectives, results, "", "pending").map((item) => item.objective_no))
         .toEqual(["B3"]);
+      expect(filterRcmObjectives(objectives, results, "", "unassessed").map((item) => item.objective_no))
+        .toEqual(["B4"]);
+      expect(isRcmDefectAssessmentPending(results[3])).toBe(true);
       const evidenceResults: RCMRowAnalysis[] = [{
         ...results[0],
         evidence: [{

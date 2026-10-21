@@ -16,7 +16,12 @@ import type {
   RCMRowAnalysis,
   TranscriptSegment,
 } from "../types";
-import { clampPlaybackTime, evidenceContext, formatTimestamp } from "../workflow";
+import {
+  clampPlaybackTime,
+  evidenceContext,
+  formatTimestamp,
+  isRcmDefectAssessmentPending,
+} from "../workflow";
 
 function changeTypeClass(changeType: string | undefined): string {
   if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
@@ -358,8 +363,18 @@ export default function StepFourTrace({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-bold uppercase tracking-wide text-slate-500">控制目标 {result.objective_no}</span>
-                  <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${result.is_deficiency ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800"}`}>
-                    {result.is_deficiency ? "识别到缺陷" : "未识别到明确缺陷"}
+                  <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
+                    result.is_deficiency
+                      ? "bg-rose-100 text-rose-800"
+                      : isRcmDefectAssessmentPending(result)
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-emerald-100 text-emerald-800"
+                  }`}>
+                    {result.is_deficiency
+                      ? "识别到缺陷"
+                      : isRcmDefectAssessmentPending(result)
+                        ? "频率未提及，未判断缺陷"
+                        : "未识别到明确缺陷"}
                   </span>
                 </div>
                 <h2 className="mt-2 text-sm font-bold leading-6 text-slate-900">{objective?.control_objective || `RCM 控制目标 ${result.objective_no}`}</h2>

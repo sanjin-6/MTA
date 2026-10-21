@@ -33,6 +33,7 @@ import {
   filterRcmObjectives,
   formatTimestamp,
   hasRcmClassification,
+  isRcmDefectAssessmentPending,
   summarizeRcm,
   type RcmStatusFilter,
 } from "../workflow";
@@ -417,6 +418,7 @@ export default function StepThreeRcm({
               <option value="diagnosed">已诊断</option>
               <option value="compliant">合规有效</option>
               <option value="risk">存在缺陷 / 风险</option>
+              <option value="unassessed">待判断（访谈未提及频率）</option>
               <option value="pending">待诊断</option>
             </select>
           </label>
@@ -465,6 +467,10 @@ export default function StepThreeRcm({
                         {result?.validation_warning ? (
                           <span className="inline-flex max-w-44 items-start gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-semibold leading-4 text-amber-800">
                             <AlertTriangle size={13} className="mt-0.5 shrink-0" />无有效证据
+                          </span>
+                        ) : result && classified && isRcmDefectAssessmentPending(result) ? (
+                          <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-semibold leading-4 text-amber-800">
+                            <Clock3 size={13} className="shrink-0" />频率未提及，未判断缺陷
                           </span>
                         ) : result && classified ? (
                           <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-bold ${result.is_deficiency ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>

@@ -16,7 +16,7 @@ import type {
   RCMRowAnalysis,
   TranscriptSegment,
 } from "./types";
-import { buildTranscript } from "./workflow";
+import { buildTranscript, isRcmDefectAssessmentPending } from "./workflow";
 
 const AUDIO_LIMIT = 500 * 1024 * 1024;
 const RCM_LIMIT = 50 * 1024 * 1024;
@@ -362,7 +362,7 @@ export default function App() {
   const downloadDemoWorkpaper = () => {
     if (!analysis) return;
     const rows = analysis.results.map((result) =>
-      `<tr><td>${escapeHtml(result.objective_no)}</td><td>${escapeHtml(objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective ?? "")}</td><td>${escapeHtml(result.current_control_activities)}</td><td>${escapeHtml(result.control_frequency)}</td><td>${escapeHtml(result.walkthrough_document)}</td><td>${escapeHtml(result.control_gap)}</td><td>${escapeHtml(result.is_deficiency ? result.deficiency : "未识别到明确缺陷")}</td><td>${escapeHtml(result.reference)}</td></tr>`,
+      `<tr><td>${escapeHtml(result.objective_no)}</td><td>${escapeHtml(objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective ?? "")}</td><td>${escapeHtml(result.current_control_activities)}</td><td>${escapeHtml(result.control_frequency)}</td><td>${escapeHtml(result.walkthrough_document)}</td><td>${escapeHtml(result.control_gap)}</td><td>${escapeHtml(result.is_deficiency ? result.deficiency : isRcmDefectAssessmentPending(result) ? "频率未提及，未判断缺陷" : "未识别到明确缺陷")}</td><td>${escapeHtml(result.reference)}</td></tr>`,
     ).join("");
     const content = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>RCM 归类结果表格（示例）</title><style>body{font:14px/1.7 Arial,sans-serif;margin:24px;color:#1e293b}.warning{padding:12px;background:#fffbeb;color:#92400e;margin-bottom:16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:8px;text-align:left;vertical-align:top}</style><div class="warning">演示数据 · 非真实审计结果 · 不得用于正式审计</div><table><thead><tr><th>目标编号</th><th>控制目标</th><th>实际控制活动</th><th>控制频率</th><th>走访记录</th><th>控制差距</th><th>缺陷识别</th><th>证据来源</th></tr></thead><tbody>${rows}</tbody></table></html>`;
     const url = URL.createObjectURL(new Blob([content], { type: "text/html;charset=utf-8" }));

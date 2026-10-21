@@ -269,7 +269,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-v2",
+        "evidence-validated-frequency-defect-v3",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -374,25 +374,34 @@ _FIRST_PASS_INSTRUCTION = (
     "有访谈证据支持的控制差距及 Deficiency；4）填写 Walkthrough document 和 Reference。"
     "本轮没有历史底稿，属于常规首次归类：historical_status 一律填空字串；updated_status "
     "依据结论填「合规」或「缺陷」；change_type 在识别到缺陷时填「新增缺陷」，否则填「无变动」。"
+    "若访谈未说明实际控制频率，则 updated_status、change_type、deficiency 留空且不得判定合规或缺陷；"
     "必须遵守以下证据及空值规则：所有判断只能依据访谈逐字稿，RCM 目标和程序只用于"
     "确定匹配范围，不能当作企业实际执行控制的证据。Current Control Activities 应客观"
     "摘录或忠实概述受访者明确描述的现行做法，不得补充逐字稿没有提及的审批、复核、"
     "文件或系统控制；Frequency 只填写逐字稿明确说明的频率（如每月、每年、按需、单次、"
-    "季度），未说明则填空字串，不得推断。若逐字稿完全没有提及与某控制目标相关的信息，"
+    "季度），未说明则填空字串，不得推断。不得引入法规、行业惯例或模型自创的应执行频率作为基准；"
+    "只根据 RCM 控制目标本身及访谈明确描述的实际控制活动和频率，判断实际做法是否与目标存在事实差距。"
+    "若目标/程序未明确要求某个频率，不得自行设定频率门槛。若逐字稿完全没有提及与某控制目标相关的信息，"
     "Current Control Activities、Frequency、Walkthrough document、Control gap、"
     "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若当前访谈片段"
     "有相关控制信息，"
-    "但访谈没有明确证明缺陷，Deficiency 填「无」，is_deficiency 填 false；不得把访谈"
-    "未提及、证据不足或无法核实本身判为缺陷。只有访谈明确证明控制不存在、未执行、"
-    "执行不完整或未按访谈所述频率执行时，才填写具体 Deficiency 并将 is_deficiency 设为"
-    "true；Control gap 只描述访谈证据明确显示的实际差异。Walkthrough document 应以"
+    "访谈未提及、证据不足或无法核实本身不得判为缺陷。若访谈未提及实际控制频率，"
+    "control_frequency 留空；该目标本轮不得作缺陷/合规判定，deficiency、updated_status、"
+    "change_type 留空且 is_deficiency 为 false，但仍可归类录音明确支持的实际控制活动、"
+    "walkthrough、control gap 和 reference。若访谈已说明实际频率，则结合控制目标、"
+    "明确描述的实际控制活动及频率判断是否存在事实差距；即使受访者没有直接说“未达标”，"
+    "只要录音所述事实足以表明活动或频率与控制目标不一致，即可填写具体 Deficiency 并将"
+    "is_deficiency 设为 true。不得仅因没有外部频率基准而自行假设缺陷；如果目标没有规定"
+    "频率含义，不能单凭实际频率数值判缺陷。没有足够事实差距时 deficiency 填「无」、"
+    "is_deficiency 填 false。Control gap 只描述访谈证据明确显示的实际差异。Walkthrough document 应以"
     "繁体中文简洁记录访谈所述的流程/执行方式，不增加未提及事实。Reference 只引用逐字稿"
     "中可用的时间戳区间；没有可用时间戳则留空，不得编造引用。所有文字字段使用繁体中文"
     "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
     "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote）；"
     "start/end 是该录音内以秒为单位的数字，不得编造或跨录音拼接；"
-    "同一条分析可引用多个录音。任何非空控制活动、走访记录、控制差距、Reference 或缺陷判断"
-    "都必须有对应的 evidence；若找不到直接证据，清空这些归类字段、将 is_deficiency 设为 false，"
+    "同一条分析可引用多个录音。每个有归类内容的控制目标至少要有一段与该目标相关且可核验的录音"
+    "evidence；同一段或多段相关证据可共同支持该目标的归类，不要求每个字段各自对应专属 evidence。"
+    "若找不到相关直接证据，清空这些归类字段、将 is_deficiency 设为 false，"
     "并将 evidence 设为空数组。"
 )
 
@@ -407,7 +416,13 @@ _INCREMENTAL_INSTRUCTION = (
     "不得把历史结论当作新访谈证据。只有新访谈提供了直接录音证据时，才填写本轮归类字段、"
     "updated_status 与 change_type；当前片段没有直接证据的条目，除 historical_status 可原样记录"
     "历史状态外，其余归类字段、updated_status 与 change_type 全部留空。"
+    "访谈未说明实际控制频率时，不得作缺陷/合规判定，deficiency、updated_status、change_type 留空；"
     "证据规则与首次归类相同：所有判断只能依据访谈逐字稿，不得把 RCM 目标或历史结论本身当作证据；"
+    "不得引入法规、行业惯例或自行设定的频率基准。访谈未说明实际控制频率时，不得作缺陷/合规判定，"
+    "但仍可归类录音明确支持的其他内容；只有明确描述的活动/频率与控制目标存在事实差距时才可判缺陷，"
+    "不要求受访者直接承认失败。"
+    "每个有归类内容的控制目标至少要有一段与该目标相关且可核验的录音 evidence；"
+    "同一段或多段相关证据可共同支持该目标的归类，不要求每个字段各自对应一条专属 evidence。"
     "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
     "start/end 以秒为单位，不得编造或跨录音拼接；没有新证据时 evidence 使用空数组。"
     "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
@@ -466,6 +481,9 @@ def _build_analysis_prompt(
         f"{_OUTPUT_JSON_EXAMPLE}. "
         "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围，speaker 为说话人、"
         "quote 必须是该说话人在对应时间范围内的逐字稿原文，不可改写或编造。"
+        "每个有归类内容的控制目标至少提供一段相关录音证据即可，不要求每个字段各自对应专属证据。"
+        "访谈未说明实际控制频率时，deficiency、updated_status、change_type 留空且 is_deficiency 为 false；"
+        "不得作缺陷/合规判定。"
         "validation_warning 是后端专用字段，模型必须留空。所有文字字段均必须存在且为字串；"
         "没有适用内容时使用空字串，"
         "不要填写「未提及」或自行添加解释；is_deficiency 必须为 JSON 布林值。字段分别对应 RCM "
@@ -645,8 +663,9 @@ def _analyze_rcm_batch(
                             "content": (
                                 "上一版结果未通过证据校验："
                                 f"{exc}\n请重新检查原始访谈逐字稿及全部控制目标。"
-                                "每项非空控制活动、走访记录、控制差距、Reference 或缺陷判断，"
-                                "都必须引用当前逐字稿中实际存在的 source_id、时间范围、说话人和原话；"
+                                "每个有归类内容的控制目标至少提供一段与该目标相关的录音证据；"
+                                "不要求每个字段各自对应一条专属证据。证据必须引用当前逐字稿中实际存在的 "
+                                "source_id、时间范围、说话人和原话；"
                                 "不得推测或编造。若无法找到直接证据，请清空该项所有归类字段，"
                                 "is_deficiency 设为 false，evidence 使用空数组。"
                                 "仍须严格遵守原输出 schema 和控制目标顺序。"
@@ -799,6 +818,24 @@ def _merge_text(values: list[str], *, ignore_none: bool = False) -> str:
     return "\n".join(merged)
 
 
+def _frequency_was_not_reported(value: str) -> bool:
+    normalized = re.sub(r"\s+", "", value).casefold()
+    return normalized in {
+        "",
+        "未提及",
+        "未说明",
+        "未明确提及",
+        "未提到",
+        "没有提及",
+        "访谈未提及控制频率",
+        "访谈未说明控制频率",
+        "未提供",
+        "未知",
+        "不详",
+        "无",
+    }
+
+
 def _merge_analysis_rows(
     objective: RCMObjective,
     partial_rows: list[RCMRowAnalysis],
@@ -819,7 +856,12 @@ def _merge_analysis_rows(
             if current is None or (not current.source_name and evidence.source_name):
                 evidence_by_key[key] = evidence
 
-    return RCMRowAnalysis(
+    reported_frequencies = [
+        row.control_frequency
+        for row in partial_rows
+        if not _frequency_was_not_reported(row.control_frequency)
+    ]
+    merged = RCMRowAnalysis(
         objective_no=objective.objective_no,
         rcm_id=_merge_text([row.rcm_id for row in partial_rows]) or objective.objective_no,
         historical_status=_merge_text([row.historical_status for row in partial_rows]),
@@ -828,10 +870,7 @@ def _merge_analysis_rows(
         current_control_activities=_merge_text(
             [row.current_control_activities for row in partial_rows]
         ),
-        control_frequency=_merge_text(
-            [row.control_frequency for row in partial_rows],
-            ignore_none=True,
-        ),
+        control_frequency=_merge_text(reported_frequencies, ignore_none=True),
         walkthrough_document=_merge_text(
             [row.walkthrough_document for row in partial_rows]
         ),
@@ -847,6 +886,18 @@ def _merge_analysis_rows(
             [row.validation_warning for row in partial_rows]
         ),
     )
+    if _frequency_was_not_reported(merged.control_frequency):
+        merged = merged.model_copy(update={"control_frequency": ""})
+    if not merged.control_frequency:
+        merged = merged.model_copy(
+            update={
+                "updated_status": "",
+                "change_type": "",
+                "deficiency": "",
+                "is_deficiency": False,
+            }
+        )
+    return merged
 
 
 def _analysis_concurrency() -> int:
