@@ -320,6 +320,121 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert "全部填空字串" in captured["messages"][1]["content"]
     assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
     assert "繁体中文" in captured["messages"][1]["content"]
+    assert "任何非空控制活动" in captured["messages"][1]["content"]
+
+
+def test_retries_once_when_classified_findings_have_no_playable_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    requests: list[list[dict[str, str]]] = []
+    responses = [
+        RCMRootAnalysis(
+            results=[
+                _result("1").model_copy(
+                    update={"current_control_activities": "每月完成审批"}
+                )
+            ]
+        ),
+        RCMRootAnalysis(
+            results=[
+                _result("1").model_copy(
+                    update={
+                        "current_control_activities": "每月完成审批",
+                        "evidence": [
+                            EvidenceReference(
+                                source_id="recording-1",
+                                start=1,
+                                end=3,
+                                speaker="A",
+                                quote="每月完成审批",
+                            )
+                        ],
+                    }
+                )
+            ]
+        ),
+    ]
+
+    def create_completion(**kwargs: object) -> object:
+        messages = kwargs["messages"]
+        requests.append(messages)
+        return _FakeCompletionStream(
+            responses[len(requests) - 1].model_dump_json()
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([objective], transcript)
+
+    assert len(requests) == 2
+    assert "上一版结果未通过证据校验" in requests[1][-1]["content"]
+    assert "不得推测或编造" in requests[1][-1]["content"]
+    assert analysis.results[0].evidence[0].source_name == "interview.wav"
+
+
+def test_still_rejects_classified_findings_after_evidence_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    response = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={"current_control_activities": "每月完成审批"}
+            )
+        ]
+    ).model_dump_json()
+    calls = 0
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return _FakeCompletionStream(response)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    with pytest.raises(LLMAnalysisError, match="without playable evidence: 1"):
+        analyze_rcm(
+            [objective],
+            "[source_id=recording-1; file=interview.wav] "
+            "[00:00:01-00:00:05] A: 每月完成审批",
+        )
+
+    assert calls == 2
 
 
 def test_openai_analysis_keeps_structured_outputs(
@@ -859,4 +974,3 @@ def test_merge_change_type_prefers_new_deficiency() -> None:
     assert _merge_change_type(["无变动", "状态修正"]) == "状态修正"
     assert _merge_change_type(["无变动", ""]) == "无变动"
     assert _merge_change_type(["", ""]) == ""
-

@@ -31,6 +31,9 @@ TRANSCRIPT_CHUNK_MAX_CHARS = 3000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
 OBJECTIVES_PER_ANALYSIS_REQUEST = 2
 RCM_ANALYSIS_CONCURRENCY = 4
+_MISSING_PLAYABLE_EVIDENCE_ERROR = (
+    "The model returned classified findings without playable evidence: "
+)
 
 
 class LLMConfigurationError(RuntimeError):
@@ -189,8 +192,7 @@ def _validate_analysis(
             )
             if missing_evidence:
                 raise LLMAnalysisError(
-                    "The model returned classified findings without playable evidence: "
-                    + ", ".join(missing_evidence)
+                    _MISSING_PLAYABLE_EVIDENCE_ERROR + ", ".join(missing_evidence)
                 )
             for result in analysis.results:
                 for evidence in result.evidence:
@@ -231,7 +233,9 @@ _FIRST_PASS_INSTRUCTION = (
     "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
     "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote）；"
     "start/end 是该录音内以秒为单位的数字，不得编造或跨录音拼接；"
-    "同一条分析可引用多个录音。若相关证据不足，evidence 使用空数组。"
+    "同一条分析可引用多个录音。任何非空控制活动、走访记录、控制差距、Reference 或缺陷判断"
+    "都必须有对应的 evidence；若找不到直接证据，清空这些归类字段、将 is_deficiency 设为 false，"
+    "并将 evidence 设为空数组。"
 )
 
 _INCREMENTAL_INSTRUCTION = (
@@ -423,6 +427,32 @@ def _analyze_rcm_batch(
                     type(exc).__name__,
                 )
                 time.sleep(delay)
+        if analysis is not None:
+            try:
+                _validate_analysis(analysis, objectives, transcript)
+            except LLMAnalysisError as exc:
+                if not str(exc).startswith(_MISSING_PLAYABLE_EVIDENCE_ERROR):
+                    raise
+                if progress_callback:
+                    progress_callback(85, "证据校验未通过，模型正在纠正分析结果")
+                messages.extend(
+                    [
+                        {"role": "assistant", "content": analysis.model_dump_json()},
+                        {
+                            "role": "user",
+                            "content": (
+                                "上一版结果未通过证据校验："
+                                f"{exc}\n请重新检查原始访谈逐字稿及全部控制目标。"
+                                "每项非空控制活动、走访记录、控制差距、Reference 或缺陷判断，"
+                                "都必须引用当前逐字稿中实际存在的 source_id、时间范围、说话人和原话；"
+                                "不得推测或编造。若无法找到直接证据，请清空该项所有归类字段，"
+                                "is_deficiency 设为 false，evidence 使用空数组。"
+                                "仍须严格遵守原输出 schema 和控制目标顺序。"
+                            ),
+                        },
+                    ]
+                )
+                analysis = request_analysis()
     except APITimeoutError as exc:
         logger.error(
             "%s analysis request timed out after %s seconds.",
