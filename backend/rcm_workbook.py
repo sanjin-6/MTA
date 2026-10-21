@@ -114,7 +114,7 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
     layout = _find_layout(workbook)
     worksheet = workbook[layout.sheet_name]
     objectives: list[RCMObjective] = []
-    seen_identifiers: set[str] = set()
+    identifier_rows: dict[str, list[int]] = {}
 
     for row_number in range(layout.header_row + 1, worksheet.max_row + 1):
         raw_objective = worksheet.cell(row_number, layout.objective_column).value
@@ -128,9 +128,7 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
         )
         if not objective_no:
             continue
-        if objective_no in seen_identifiers:
-            raise ValueError(f"Duplicate control objective identifier: {objective_no}")
-        seen_identifiers.add(objective_no)
+        identifier_rows.setdefault(objective_no, []).append(row_number)
 
         procedure = ""
         if layout.procedure_column is not None:
@@ -146,6 +144,20 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
 
     if not objectives:
         raise ValueError("No control objectives were found below the column header.")
+    duplicates = {
+        identifier: rows
+        for identifier, rows in identifier_rows.items()
+        if len(rows) > 1
+    }
+    if duplicates:
+        duplicate_details = "; ".join(
+            f"{identifier}（第 {', '.join(map(str, rows))} 行）"
+            for identifier, rows in sorted(duplicates.items())
+        )
+        raise ValueError(
+            f"RCM 工作表“{worksheet.title}”存在重复控制目标编号：{duplicate_details}。"
+            "请在工作簿中为每个控制目标设置唯一编号后重新上传；系统不会自动合并或跳过重复项。"
+        )
     return objectives
 
 

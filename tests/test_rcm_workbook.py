@@ -126,6 +126,29 @@ def test_reads_separate_objective_number_and_text_from_provided_template() -> No
     assert objectives[0].key_procedure == "Bank reconciliation"
 
 
+def test_duplicate_objective_error_lists_all_worksheet_rows() -> None:
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Risk Matrix"
+    worksheet.append(
+        ["Control objective No.", "Control objective", "Key Procedure"]
+    )
+    worksheet.append([1, "Cash is reconciled.", "Prepare reconciliation"])
+    worksheet.append([2, "Payments are approved.", "Review approval"])
+    worksheet.append([1, "Cash balances are reviewed.", "Review balances"])
+    output = BytesIO()
+    workbook.save(output)
+
+    with pytest.raises(ValueError) as exc_info:
+        read_rcm_objectives(output.getvalue())
+
+    assert str(exc_info.value) == (
+        "RCM 工作表“Risk Matrix”存在重复控制目标编号：1（第 2, 4 行）。"
+        "请在工作簿中为每个控制目标设置唯一编号后重新上传；"
+        "系统不会自动合并或跳过重复项。"
+    )
+
+
 def test_exports_to_matching_columns_in_provided_template() -> None:
     analysis = RCMRootAnalysis(
         results=[
