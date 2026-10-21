@@ -81,6 +81,7 @@ export default function App() {
   const [audioSourceUrls, setAudioSourceUrls] = useState<AudioSourceUrl[]>([]);
   const [activeAudioSourceId, setActiveAudioSourceId] = useState<string | null>(null);
   const [pendingSeek, setPendingSeek] = useState<{ sourceId: string; seconds: number } | null>(null);
+  const [traceObjectiveNo, setTraceObjectiveNo] = useState<string | null>(null);
 
   const working = job?.status === "queued" || job?.status === "running";
   const disabled = working || correcting || analyzing || exporting;
@@ -506,7 +507,12 @@ export default function App() {
             onAnalyze={() => void analyze()}
             onPrevious={() => setCurrentStep(2)}
             onNext={() => {
+              setTraceObjectiveNo(null);
               setError(null);
+              setCurrentStep(4);
+            }}
+            onViewTrace={(objectiveNo) => {
+              setTraceObjectiveNo(objectiveNo);
               setCurrentStep(4);
             }}
           />
@@ -518,6 +524,7 @@ export default function App() {
             segments={segments}
             speakerNames={speakerNames}
             analysis={analysis}
+            focusObjectiveNo={traceObjectiveNo}
             onUpdate={updateFinding}
             onDelete={(objectiveNo) => {
               if (!analysis?.results.some((item) => item.objective_no === objectiveNo)) return;
@@ -526,8 +533,12 @@ export default function App() {
               removeAnalysisResult(objectiveNo);
               setExportNotice("");
             }}
-            onPrevious={() => setCurrentStep(3)}
+            onPrevious={() => {
+              setTraceObjectiveNo(null);
+              setCurrentStep(3);
+            }}
             onNext={() => {
+              setTraceObjectiveNo(null);
               setError(null);
               setCurrentStep(5);
             }}

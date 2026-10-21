@@ -35,10 +35,11 @@ function EvidenceContextCard({
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
 }) {
+  const context = evidenceContext(segments, evidence.source_id, evidence.start, evidence.end);
   const audioRef = useRef<HTMLAudioElement>(null);
   const shouldPlay = useRef(false);
+  const playbackRange = useRef({ start: context?.start ?? evidence.start, end: context?.end ?? evidence.end });
   const source = audioSources.find((item) => item.source_id === evidence.source_id);
-  const context = evidenceContext(segments, evidence.source_id, evidence.start, evidence.end);
   const [playError, setPlayError] = useState("");
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackTime, setPlaybackTime] = useState(context?.start ?? evidence.start);
@@ -47,8 +48,9 @@ function EvidenceContextCard({
   const startPlayback = async () => {
     if (!audioRef.current || !context) return;
     const audio = audioRef.current;
-    audio.currentTime = clampPlaybackTime(audio.currentTime, context.start, context.end);
-    if (audio.currentTime >= context.end) audio.currentTime = context.start;
+    const { start, end } = playbackRange.current;
+    audio.currentTime = clampPlaybackTime(audio.currentTime, start, end);
+    if (audio.currentTime >= end) audio.currentTime = start;
     try {
       await audio.play();
       setIsPlaying(true);
@@ -58,17 +60,16 @@ function EvidenceContextCard({
     }
   };
 
-  const playContext = () => {
+  const playRange = (start: number, end: number) => {
     if (!audioRef.current || !source || !context) return;
     setPlayError("");
+    playbackRange.current = { start, end };
     if (audioRef.current.readyState < HTMLMediaElement.HAVE_METADATA) {
       shouldPlay.current = true;
       audioRef.current.load();
       return;
     }
-    if (audioRef.current.currentTime < context.start || audioRef.current.currentTime >= context.end) {
-      audioRef.current.currentTime = context.start;
-    }
+    audioRef.current.currentTime = start;
     void startPlayback();
   };
 
@@ -78,7 +79,19 @@ function EvidenceContextCard({
         <div className="min-w-0">
           <p className="break-all text-xs font-bold text-slate-800">{sourceLabel}</p>
           <p className="mt-1 text-[11px] text-slate-500">
-            证据时间 {formatTimestamp(evidence.start)}–{formatTimestamp(evidence.end)}
+            证据时间{" "}
+            {source && context ? (
+              <button
+                type="button"
+                onClick={() => playRange(evidence.start, evidence.end)}
+                className="font-mono font-semibold text-blue-700 underline decoration-blue-300 underline-offset-2 hover:text-blue-900 focus:outline-none focus:ring-2 focus:ring-blue-200"
+                aria-label={`播放证据片段 ${formatTimestamp(evidence.start)} 至 ${formatTimestamp(evidence.end)}`}
+              >
+                {formatTimestamp(evidence.start)}–{formatTimestamp(evidence.end)}
+              </button>
+            ) : (
+              <span>{formatTimestamp(evidence.start)}–{formatTimestamp(evidence.end)}</span>
+            )}
             {context && ` · 对话上下文 ${formatTimestamp(context.start)}–${formatTimestamp(context.end)}`}
           </p>
           {(evidence.speaker || evidence.quote) && (
@@ -96,7 +109,7 @@ function EvidenceContextCard({
                 audioRef.current?.pause();
                 setIsPlaying(false);
               } else {
-                playContext();
+                playRange(context.start, context.end);
               }
             }}
             className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
@@ -129,20 +142,21 @@ function EvidenceContextCard({
           onLoadedMetadata={(event) => {
             if (!shouldPlay.current) return;
             shouldPlay.current = false;
-            event.currentTarget.currentTime = context.start;
+            event.currentTarget.currentTime = playbackRange.current.start;
             void startPlayback();
           }}
           onSeeking={(event) => {
-            const boundedTime = clampPlaybackTime(event.currentTarget.currentTime, context.start, context.end);
+            const { start, end } = playbackRange.current;
+            const boundedTime = clampPlaybackTime(event.currentTarget.currentTime, start, end);
             if (event.currentTarget.currentTime !== boundedTime) event.currentTarget.currentTime = boundedTime;
           }}
           onTimeUpdate={(event) => {
             const currentTime = event.currentTarget.currentTime;
             setPlaybackTime(clampPlaybackTime(currentTime, context.start, context.end));
-            if (currentTime >= context.end) {
+            if (currentTime >= playbackRange.current.end) {
               event.currentTarget.pause();
-              event.currentTarget.currentTime = context.end;
-              setPlaybackTime(context.end);
+              event.currentTarget.currentTime = playbackRange.current.end;
+              setPlaybackTime(playbackRange.current.end);
               setIsPlaying(false);
             }
           }}
@@ -273,6 +287,7 @@ export default function StepFourTrace({
   segments,
   speakerNames,
   analysis,
+  focusObjectiveNo,
   onUpdate,
   onDelete,
   onPrevious,
@@ -283,12 +298,34 @@ export default function StepFourTrace({
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
   analysis: RCMRootAnalysis | null;
+  focusObjectiveNo: string | null;
   onUpdate: (objectiveNo: string, update: Partial<RCMRowAnalysis>) => void;
   onDelete: (objectiveNo: string) => void;
   onPrevious: () => void;
   onNext: () => void;
 }) {
   const results = analysis?.results ?? [];
+  const cardRefs = useRef(new Map<string, HTMLElement>());
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [highlightedObjectiveNo, setHighlightedObjectiveNo] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!focusObjectiveNo) return;
+    const card = cardRefs.current.get(focusObjectiveNo);
+    if (!card) return;
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    card.focus({ preventScroll: true });
+    setHighlightedObjectiveNo(focusObjectiveNo);
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => {
+      setHighlightedObjectiveNo(null);
+      highlightTimer.current = null;
+    }, 2200);
+  }, [focusObjectiveNo]);
+
+  useEffect(() => () => {
+    if (highlightTimer.current) clearTimeout(highlightTimer.current);
+  }, []);
 
   return (
     <div className="space-y-6">
@@ -303,7 +340,20 @@ export default function StepFourTrace({
       {results.length ? results.map((result) => {
         const objective = objectives.find((item) => item.objective_no === result.objective_no);
         return (
-          <article key={result.objective_no} className="overflow-visible rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <article
+            key={result.objective_no}
+            ref={(element) => {
+              if (element) cardRefs.current.set(result.objective_no, element);
+              else cardRefs.current.delete(result.objective_no);
+            }}
+            tabIndex={-1}
+            aria-label={`控制目标 ${result.objective_no} 证据溯源复核`}
+            className={`overflow-visible rounded-2xl border bg-white shadow-sm transition-all duration-500 ${
+              highlightedObjectiveNo === result.objective_no
+                ? "border-blue-400 ring-4 ring-blue-200 shadow-lg"
+                : "border-slate-200"
+            }`}
+          >
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">

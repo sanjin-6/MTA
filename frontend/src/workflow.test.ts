@@ -102,6 +102,12 @@ describe("transcript workflow", () => {
     expect(clampPlaybackTime(95, 41, 88)).toBe(88);
   });
 
+  it("keeps direct evidence playback within the cited clip interval", () => {
+    expect(clampPlaybackTime(19, 22, 27)).toBe(22);
+    expect(clampPlaybackTime(24, 22, 27)).toBe(24);
+    expect(clampPlaybackTime(31, 22, 27)).toBe(27);
+  });
+
   it("builds evidence lines with mapped speaker names and ignores blank segments", () => {
     expect(buildTranscript(segments, { "Speaker 0": "审计师" })).toBe(
       "[00:00:12-00:00:15] 审计师: 请提供审批记录。",

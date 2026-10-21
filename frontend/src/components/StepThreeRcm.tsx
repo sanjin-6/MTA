@@ -11,6 +11,7 @@ import {
   FileSpreadsheet,
   History,
   Headphones,
+  ExternalLink,
   LoaderCircle,
   Pause,
   Play,
@@ -203,6 +204,7 @@ export default function StepThreeRcm({
   onReadRCM,
   onAnalyze,
   onPrevious,
+  onViewTrace,
   onNext,
 }: {
   rcmFile: File | null;
@@ -222,6 +224,7 @@ export default function StepThreeRcm({
   onReadRCM: () => void;
   onAnalyze: () => void;
   onPrevious: () => void;
+  onViewTrace: (objectiveNo: string) => void;
   onNext: () => void;
 }) {
   const results = analysis?.results ?? [];
@@ -428,6 +431,7 @@ export default function StepThreeRcm({
                   <th className="min-w-[360px] px-3 py-3">关联证据链（多音频溯源）</th>
                   <th className="px-3 py-3">变更</th>
                   <th className="px-3 py-3">审计结论</th>
+                  <th className="px-3 py-3">复核操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -473,11 +477,25 @@ export default function StepThreeRcm({
                           </span>
                         )}
                       </td>
+                      <td className="px-3 py-4">
+                        {result ? (
+                          <button
+                            type="button"
+                            onClick={() => onViewTrace(objective.objective_no)}
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-blue-700 shadow-sm transition hover:border-blue-300 hover:bg-blue-50 focus:outline-none focus:ring-2 focus:ring-blue-200"
+                            aria-label={`查看控制目标 ${objective.objective_no} 的证据溯源`}
+                          >
+                            <ExternalLink size={13} />查看证据溯源
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400">诊断后可复核</span>
+                        )}
+                      </td>
                     </tr>
                   );
                 })}
                 {!visibleObjectives.length && (
-                  <tr><td colSpan={5} className="px-4 py-10 text-center text-sm text-slate-500">没有符合搜索和状态筛选条件的控制目标。</td></tr>
+                  <tr><td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">没有符合搜索和状态筛选条件的控制目标。</td></tr>
                 )}
               </tbody>
             </table>

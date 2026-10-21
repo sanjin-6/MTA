@@ -88,6 +88,25 @@ describe("audit workbench state", () => {
     expect(useAuditStore.getState().analysis?.results[0].control_gap).toBe("发现新的差距");
   });
 
+  it("preserves the defect narrative when the deficiency flag changes", () => {
+    const store = useAuditStore.getState();
+    store.setAnalysis({
+      results: [{ ...analysis.results[0], deficiency: "审批记录缺少复核签字" }],
+    });
+
+    useAuditStore.getState().updateAnalysis("1", { is_deficiency: true });
+    expect(useAuditStore.getState().analysis?.results[0]).toMatchObject({
+      deficiency: "审批记录缺少复核签字",
+      is_deficiency: true,
+    });
+
+    useAuditStore.getState().updateAnalysis("1", { is_deficiency: false });
+    expect(useAuditStore.getState().analysis?.results[0]).toMatchObject({
+      deficiency: "审批记录缺少复核签字",
+      is_deficiency: false,
+    });
+  });
+
   it("removes only the selected analysis result", () => {
     const store = useAuditStore.getState();
     store.setAnalysis({
