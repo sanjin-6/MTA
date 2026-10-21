@@ -124,8 +124,26 @@ def _validate_analysis(
         problems.append("results are not in the original RCM order")
     if problems:
         raise LLMAnalysisError("The model returned an incomplete or invalid RCM mapping (" + "; ".join(problems) + ").")
+    source_ids = (
+        set(re.findall(r"\[source_id=([^;\]]+);", transcript))
+        if transcript
+        else set()
+    )
+    all_evidence = [
+        evidence
+        for result in analysis.results
+        for evidence in result.evidence
+    ]
+    if all_evidence and not source_ids:
+        raise LLMAnalysisError(
+            "The model returned recording evidence without a source transcript."
+        )
+    missing_evidence = _missing_playable_evidence_objectives(analysis)
+    if missing_evidence:
+        raise LLMAnalysisError(
+            _MISSING_PLAYABLE_EVIDENCE_ERROR + ", ".join(missing_evidence)
+        )
     if transcript is not None:
-        source_ids = set(re.findall(r"\[source_id=([^;\]]+);", transcript))
         if source_ids:
             source_names = {
                 source_id: source_name
@@ -178,11 +196,6 @@ def _validate_analysis(
                     "The model returned evidence timestamps outside the transcript: "
                     + ", ".join(invalid_ranges)
                 )
-            missing_evidence = _missing_playable_evidence_objectives(analysis)
-            if missing_evidence:
-                raise LLMAnalysisError(
-                    _MISSING_PLAYABLE_EVIDENCE_ERROR + ", ".join(missing_evidence)
-                )
             for result in analysis.results:
                 for evidence in result.evidence:
                     evidence.source_name = source_names.get(
@@ -208,6 +221,9 @@ def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
         or result.walkthrough_document
         or result.control_gap
         or result.deficiency
+        or result.is_deficiency
+        or result.updated_status
+        or result.change_type
         or result.reference
     ) and not result.evidence
 
@@ -236,10 +252,9 @@ def _clear_unplayable_findings(
             updates.update(
                 {
                     "historical_status": "",
-                    "updated_status": "",
-                    "change_type": "",
                 }
             )
+        updates.update({"updated_status": "", "change_type": ""})
         cleaned_results.append(result.model_copy(update=updates))
     return RCMRootAnalysis(results=cleaned_results)
 
@@ -288,9 +303,9 @@ _INCREMENTAL_INSTRUCTION = (
     "是否带来新的风险点或补充了新的控制活动证据；"
     "3）对每个控制点分别输出 historical_status（历史底稿中的既有状态）、updated_status（结合新访谈后的状态）、"
     "change_type（无变动/状态修正/新增缺陷）以及缺陷描述与证据溯源。"
-    "绝对禁止全量覆盖：新访谈没有涉及的历史条目必须完整保留其历史结论，不得删除、改写或重述；"
-    "只有新访谈提供了直接证据时才更新该条目并给出新证据。没有新证据的条目，updated_status 与 "
-    "historical_status 保持一致，change_type 填「无变动」。"
+    "不得把历史结论当作新访谈证据。只有新访谈提供了直接录音证据时，才填写本轮归类字段、"
+    "updated_status 与 change_type；当前片段没有直接证据的条目，除 historical_status 可原样记录"
+    "历史状态外，其余归类字段、updated_status 与 change_type 全部留空。"
     "证据规则与首次归类相同：所有判断只能依据访谈逐字稿，不得把 RCM 目标或历史结论本身当作证据；"
     "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
     "start/end 以秒为单位，不得编造或跨录音拼接；没有新证据时 evidence 使用空数组。"
@@ -299,13 +314,11 @@ _INCREMENTAL_INSTRUCTION = (
 
 _REVIEW_INSTRUCTION = (
     "你是港资／外资企业内审工作底稿助理。本轮仅提供历史已归类好的 RCM 底稿，没有新访谈逐字稿，"
-    "请执行【历史底稿复核】。请对历史 RCM 表格进行重新审视、结构对齐与合规性检查："
-    "1）核对每个控制点的编号、控制目标、关键程序与归类结论是否结构对齐、自洽；"
-    "2）检查历史归类结论是否完整、合规，是否存在明显遗漏、矛盾或需要修正的归类；"
-    "3）对每个控制点输出 historical_status（历史底稿记录的既有状态）、updated_status（复核后的状态）、"
-    "change_type（无变动/状态修正/新增缺陷）以及复核说明（写入 deficiency 或 control_gap）。"
-    "由于没有新访谈证据，evidence 一律使用空数组，reference 留空，不得编造证据或时间戳。"
-    "复核只能基于历史底稿本身的内容，不得凭空添加未记载的控制活动或缺陷。"
+    "由于没有录音证据，本轮不得对任何 RCM 控制目标作出风险归类或复核结论。"
+    "只可将历史底稿中原样记录的状态填入 historical_status 作为历史信息；"
+    "updated_status、change_type、current_control_activities、control_frequency、"
+    "walkthrough_document、control_gap、deficiency、reference 全部留空，is_deficiency 设为 false，"
+    "evidence 使用空数组。不得把历史记录当作本轮录音证据或新的诊断结论。"
     "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
 )
 

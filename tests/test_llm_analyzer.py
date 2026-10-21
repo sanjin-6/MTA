@@ -212,6 +212,25 @@ def test_rejects_classified_findings_without_playable_evidence() -> None:
         )
 
 
+def test_rejects_classified_findings_without_a_transcript() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="",
+        worksheet_row=2,
+    )
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={"updated_status": "合规"}
+            )
+        ]
+    )
+
+    with pytest.raises(LLMAnalysisError, match="without playable evidence: 1"):
+        _validate_analysis(analysis, [objective])
+
+
 def test_rejects_duplicate_objective_results() -> None:
     objectives = [
         RCMObjective(
@@ -459,6 +478,66 @@ def test_clears_unsupported_findings_after_evidence_repair(
     assert result.evidence == []
     assert len(warnings) == 1
     assert warnings[0].endswith("缺少可播放证据的归类结论已清空：1")
+
+
+def test_history_only_analysis_does_not_create_classification_without_recording(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    response = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "historical_status": "合规",
+                    "updated_status": "缺陷",
+                    "change_type": "新增缺陷",
+                    "current_control_activities": "每月完成审批",
+                    "is_deficiency": True,
+                }
+            )
+        ]
+    ).model_dump_json()
+    calls = 0
+    warnings: list[str] = []
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return _FakeCompletionStream(response)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm(
+        [objective],
+        "",
+        historical_rcm="历史底稿内容",
+        warning_callback=warnings.append,
+    )
+
+    result = analysis.results[0]
+    assert calls == 2
+    assert result.historical_status == "合规"
+    assert result.updated_status == ""
+    assert result.change_type == ""
+    assert result.current_control_activities == ""
+    assert result.is_deficiency is False
+    assert result.evidence == []
+    assert warnings
 
 
 def test_openai_analysis_keeps_structured_outputs(
@@ -976,7 +1055,7 @@ def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript
     )
 
     assert "增量更新与重新归类" in prompt
-    assert "绝对禁止全量覆盖" in prompt
+    assert "不得把历史结论当作新访谈证据" in prompt
     assert "<historical_rcm>" in prompt
     assert "<interview_transcript>" in prompt
 
@@ -988,8 +1067,8 @@ def test_build_analysis_prompt_uses_review_mode_with_history_only() -> None:
         '{"tables":[{"sheet":"RCM","rows":[]}]}',
     )
 
-    assert "历史底稿复核" in prompt
-    assert "evidence 一律使用空数组" in prompt
+    assert "不得对任何 RCM 控制目标作出风险归类或复核结论" in prompt
+    assert "不得把历史记录当作本轮录音证据" in prompt
     assert "<historical_rcm>" in prompt
 
 
