@@ -44,6 +44,15 @@ class EvidenceReference(BaseModel):
         return self
 
 
+class InterviewFact(BaseModel):
+    summary: str = Field(min_length=1)
+    evidence: list[EvidenceReference] = Field(min_length=1)
+
+
+class InterviewSemanticSummary(BaseModel):
+    facts: list[InterviewFact] = Field(default_factory=list)
+
+
 class RCMRowAnalysis(BaseModel):
     objective_no: str = Field(description="Exact objective identifier from the RCM")
     rcm_id: str = Field(default="", description="Control point number from the RCM")

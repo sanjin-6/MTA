@@ -9,11 +9,17 @@ from collections import OrderedDict
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import TypeVar
 
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
 
-from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
+from backend.schemas import (
+    InterviewSemanticSummary,
+    RCMObjective,
+    RCMRootAnalysis,
+    RCMRowAnalysis,
+)
 
 logger = logging.getLogger(__name__)
 _SOURCE_TIMESTAMP_PATTERN = re.compile(
@@ -45,12 +51,14 @@ RCM_ANALYSIS_CACHE_SIZE = 2048
 _LLM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(RCM_ANALYSIS_CONCURRENCY)
 _ANALYSIS_CACHE: OrderedDict[str, RCMRowAnalysis] = OrderedDict()
 _ANALYSIS_CACHE_LOCK = threading.Lock()
+_SEMANTIC_SUMMARY_CACHE: OrderedDict[str, InterviewSemanticSummary] = OrderedDict()
 _MISSING_PLAYABLE_EVIDENCE_ERROR = (
     "The model returned classified findings without playable evidence: "
 )
 _INVALID_PLAYABLE_EVIDENCE_ERROR = (
     "The model returned evidence that could not be verified against the transcript: "
 )
+_RESPONSE_TYPE = TypeVar("_RESPONSE_TYPE")
 
 
 class LLMConfigurationError(RuntimeError):
@@ -112,6 +120,52 @@ def _stream_error_details(exc: APIError) -> tuple[str, str, str, str, str]:
     )
     message = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED]", message)
     return code[:100], error_type[:100], param[:100], request_id[:120], message[:300]
+
+
+def _request_with_retries(
+    provider: str,
+    request: Callable[[], _RESPONSE_TYPE],
+) -> _RESPONSE_TYPE:
+    max_attempts = max(LLM_CONNECTION_RETRY_ATTEMPTS, LLM_STREAM_RETRY_ATTEMPTS) + 1
+    for attempt in range(max_attempts):
+        try:
+            return request()
+        except APITimeoutError:
+            raise
+        except APIStatusError:
+            raise
+        except APIConnectionError as exc:
+            if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
+                raise
+            delay = LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+            logger.warning(
+                "%s analysis connection failed (attempt %d/%d); retrying in %d seconds (%s).",
+                provider,
+                attempt + 1,
+                LLM_CONNECTION_RETRY_ATTEMPTS + 1,
+                delay,
+                type(exc).__name__,
+            )
+            time.sleep(delay)
+        except APIError as exc:
+            if attempt >= LLM_STREAM_RETRY_ATTEMPTS:
+                raise
+            delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+            code, error_type, param, request_id, _ = _stream_error_details(exc)
+            logger.warning(
+                "%s streaming response reported an error; retrying in %d seconds "
+                "(attempt %d/%d, code=%s, type=%s, param=%s, request_id=%s).",
+                provider,
+                delay,
+                attempt + 1,
+                LLM_STREAM_RETRY_ATTEMPTS + 1,
+                code or "unknown",
+                error_type or "unknown",
+                param or "unknown",
+                request_id or "unknown",
+            )
+            time.sleep(delay)
+    raise AssertionError("The model request retry loop exited without a result.")
 
 
 def _client_settings() -> tuple[str, str, str | None, str]:
@@ -287,7 +341,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-frequency-defect-v3",
+        "evidence-validated-frequency-defect-semantic-summary-v4",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -315,6 +369,7 @@ def _cache_analysis(fingerprint: str, result: RCMRowAnalysis) -> None:
 def _clear_analysis_cache() -> None:
     with _ANALYSIS_CACHE_LOCK:
         _ANALYSIS_CACHE.clear()
+        _SEMANTIC_SUMMARY_CACHE.clear()
 
 
 def _missing_playable_evidence_objectives(
@@ -472,6 +527,7 @@ def _build_analysis_prompt(
     objectives: list[RCMObjective],
     transcript: str,
     historical_rcm: str | None,
+    semantic_summary: InterviewSemanticSummary | None = None,
 ) -> str:
     has_history = bool(historical_rcm and historical_rcm.strip())
     has_transcript = bool(transcript.strip())
@@ -517,8 +573,197 @@ def _build_analysis_prompt(
     ]
     if has_history:
         parts.append(f"<historical_rcm>\n{historical_rcm}\n</historical_rcm>")
+    if semantic_summary and semantic_summary.facts:
+        parts.append(
+            "<interview_semantic_summary>\n"
+            + json.dumps(
+                semantic_summary.model_dump(mode="json"),
+                ensure_ascii=False,
+            )
+            + "\n</interview_semantic_summary>"
+        )
+        parts.append(
+            "先使用上述访谈语义整理理解事实和上下文，再逐项对照 RCM。该整理仅为辅助索引，"
+            "可能有遗漏或语义误差；必须回到原始逐字稿核对，不得把整理摘要当作审计证据。"
+            "最终 evidence 的 source_id、source_name、speaker、quote、start/end 必须从原始逐字稿提取并核实，"
+            "不得照抄摘要中不存在或无法在原稿找到的内容。不得改变受访者原意、补充推断或把计划描述成已执行。"
+        )
     parts.append(f"<interview_transcript>\n{transcript}\n</interview_transcript>")
     return "\n\n".join(parts)
+
+
+_SEMANTIC_SUMMARY_INSTRUCTION = (
+    "你是访谈逐字稿的语义整理助手。请按事实顺序提取本片段中与内控流程、控制活动、"
+    "执行频率、责任人、审批/复核、例外、未执行、尚未实施、计划、否定、不确定及前后因果有关的事实。"
+    "用简洁中文忠实概括每项事实，不改变受访者原意、不补充推断；严格区分已执行、未执行、计划中、"
+    "假设和不确定表述。保留可能影响语义的上下文，不将口语表达转换成确定但原文未表达的结论。"
+    "每项事实必须附至少一条原始 evidence：source_id、source_name、speaker、quote、start/end 秒数。"
+    "quote 必须是单一逐字稿行中的原文片段，start/end 必须落在该行的原始时间范围内；"
+    "不得改写、拼接不同录音或编造时间戳。"
+    "evidence 用于让后续 RCM 判断回查原文；摘要自身不是审计证据。若片段没有可整理的相关事实，"
+    "facts 返回空数组。只返回符合 schema 的 JSON，不要 Markdown 或其他说明。"
+)
+
+
+def _summary_fingerprint(transcript: str) -> str:
+    return hashlib.sha256(
+        ("semantic-summary-v1\0" + transcript).encode("utf-8")
+    ).hexdigest()
+
+
+def _validate_semantic_summary(
+    summary: InterviewSemanticSummary,
+    transcript: str,
+) -> InterviewSemanticSummary:
+    if not summary.facts:
+        return summary
+    references = [
+        evidence
+        for fact in summary.facts
+        for evidence in fact.evidence
+    ]
+    synthetic = RCMRootAnalysis(
+        results=[
+            RCMRowAnalysis(
+                objective_no="semantic-summary",
+                current_control_activities="访谈事实摘要",
+                control_frequency="",
+                walkthrough_document="",
+                control_gap="",
+                deficiency="",
+                is_deficiency=False,
+                reference="",
+                evidence=references,
+            )
+        ]
+    )
+    _validate_analysis(
+        synthetic,
+        [
+            RCMObjective(
+                objective_no="semantic-summary",
+                control_objective="",
+                worksheet_row=1,
+            )
+        ],
+        transcript,
+    )
+    return summary
+
+
+def _summarize_transcript_chunk(
+    transcript: str,
+) -> InterviewSemanticSummary:
+    fingerprint = _summary_fingerprint(transcript)
+    with _ANALYSIS_CACHE_LOCK:
+        cached = _SEMANTIC_SUMMARY_CACHE.get(fingerprint)
+        if cached:
+            _SEMANTIC_SUMMARY_CACHE.move_to_end(fingerprint)
+            return cached.model_copy(deep=True)
+
+    provider, api_key, base_url, model = _client_settings()
+    client_options: dict[str, str] = {"api_key": api_key}
+    if base_url:
+        client_options["base_url"] = base_url
+    client = OpenAI(
+        **client_options,
+        timeout=LLM_ANALYSIS_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an internal-audit transcript fact organizer. "
+                "Never infer facts beyond the cited transcript."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"{_SEMANTIC_SUMMARY_INSTRUCTION}\n\n"
+                f"<interview_transcript>\n{transcript}\n</interview_transcript>"
+            ),
+        },
+    ]
+
+    def request_summary() -> InterviewSemanticSummary:
+        with _LLM_REQUEST_SEMAPHORE:
+            if provider == "qwen":
+                response_stream = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    stream=True,
+                )
+                content_parts: list[str] = []
+                with response_stream as stream:
+                    for chunk in stream:
+                        if chunk.choices:
+                            content = chunk.choices[0].delta.content
+                            if content:
+                                content_parts.append(content)
+                content = "".join(content_parts)
+                if not content:
+                    raise LLMAnalysisError("Qwen 未返回访谈语义整理结果。")
+                return InterviewSemanticSummary.model_validate_json(content)
+
+            response = client.beta.chat.completions.parse(
+                model=model,
+                messages=messages,
+                response_format=InterviewSemanticSummary,
+            )
+            summary = response.choices[0].message.parsed
+            if summary is None:
+                raise LLMAnalysisError("模型未返回结构化的访谈语义整理结果。")
+            return summary
+
+    try:
+        summary = _request_with_retries(provider, request_summary)
+        summary = _validate_semantic_summary(summary, transcript)
+    except APITimeoutError as exc:
+        raise LLMAnalysisError(
+            f"{provider} 访谈语义整理请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"
+        ) from exc
+    except APIStatusError as exc:
+        raise LLMAnalysisError(_request_error_message(provider, exc.status_code)) from exc
+    except APIConnectionError as exc:
+        raise LLMAnalysisError(
+            f"{provider} 访谈语义整理请求无法连接，请检查网络与模型服务。"
+        ) from exc
+    except APIError as exc:
+        code, error_type, _, request_id, message = _stream_error_details(exc)
+        details = "；".join(
+            value for value in (
+                f"code={code}" if code else "",
+                f"type={error_type}" if error_type else "",
+                f"request_id={request_id}" if request_id else "",
+                message,
+            ) if value
+        )
+        raise LLMAnalysisError(
+            f"{provider} 访谈语义整理流式响应失败：{details or '模型服务返回错误'}"
+        ) from exc
+    except OpenAIError as exc:
+        logger.error(
+            "%s semantic summary request failed (%s).",
+            provider,
+            type(exc).__name__,
+        )
+        raise LLMAnalysisError(
+            f"{provider} 访谈语义整理请求失败，请检查模型服务配置与日志。"
+        ) from exc
+    except (json.JSONDecodeError, ValidationError, _EvidenceValidationError) as exc:
+        raise LLMAnalysisError(
+            f"{provider} 访谈语义整理未通过结构或原文证据校验：{exc}"
+        ) from exc
+
+    with _ANALYSIS_CACHE_LOCK:
+        _SEMANTIC_SUMMARY_CACHE[fingerprint] = summary.model_copy(deep=True)
+        _SEMANTIC_SUMMARY_CACHE.move_to_end(fingerprint)
+        while len(_SEMANTIC_SUMMARY_CACHE) > RCM_ANALYSIS_CACHE_SIZE:
+            _SEMANTIC_SUMMARY_CACHE.popitem(last=False)
+    return summary
 
 
 def _merge_change_type(values: list[str]) -> str:
@@ -540,6 +785,7 @@ def _analyze_rcm_batch(
     historical_rcm: str | None = None,
     progress_callback: Callable[[int, str], None] | None = None,
     warning_callback: Callable[[str], None] | None = None,
+    semantic_summary: InterviewSemanticSummary | None = None,
 ) -> RCMRootAnalysis:
     if progress_callback:
         progress_callback(10, "正在整理 RCM 控制目标与访谈证据")
@@ -579,7 +825,12 @@ def _analyze_rcm_batch(
         )
     objectives = uncached_objectives
     provider, api_key, base_url, model = _client_settings()
-    prompt = _build_analysis_prompt(objectives, transcript, historical_rcm)
+    prompt = _build_analysis_prompt(
+        objectives,
+        transcript,
+        historical_rcm,
+        semantic_summary,
+    )
 
     try:
         if progress_callback:
@@ -985,6 +1236,7 @@ def _run_analysis_request(
     progress_callback: Callable[[int, str], None] | None,
     historical_rcm: str | None = None,
     warning_callback: Callable[[str], None] | None = None,
+    semantic_summary: InterviewSemanticSummary | None = None,
 ) -> RCMRootAnalysis:
     try:
         return _analyze_rcm_batch(
@@ -1000,6 +1252,7 @@ def _run_analysis_request(
                 if warning_callback
                 else None
             ),
+            semantic_summary,
         )
     except LLMAnalysisError as exc:
         raise LLMAnalysisError(
@@ -1017,6 +1270,7 @@ def _run_analysis_requests_concurrently(
     historical_rcm: str | None = None,
     warning_callback: Callable[[str], None] | None = None,
     batch_callback: Callable[[list[RCMRowAnalysis]], None] | None = None,
+    semantic_summaries: list[InterviewSemanticSummary | None] | None = None,
 ) -> None:
     total_requests = len(requests)
     transcript_chunk_count = len(transcript_chunks)
@@ -1081,6 +1335,9 @@ def _run_analysis_requests_concurrently(
             ),
             historical_rcm,
             warning_callback,
+            semantic_summaries[transcript_index]
+            if semantic_summaries is not None
+            else None,
         )
         return transcript_index, objective_index, partial_analysis
 
@@ -1140,6 +1397,36 @@ def analyze_rcm(
         raise LLMAnalysisError("No RCM control objectives were provided.")
 
     transcript_chunks = _split_transcript(transcript)
+    semantic_summaries: list[InterviewSemanticSummary | None] = [
+        None for _ in transcript_chunks
+    ]
+    if any(
+        _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
+        for chunk in transcript_chunks
+        for line in chunk.splitlines()
+    ):
+        if progress_callback:
+            progress_callback(8, "正在逐段整理访谈语义并校验原文证据")
+        for transcript_index, transcript_chunk in enumerate(transcript_chunks):
+            if not any(
+                _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
+                for line in transcript_chunk.splitlines()
+            ):
+                continue
+            try:
+                semantic_summaries[transcript_index] = _summarize_transcript_chunk(
+                    transcript_chunk
+                )
+            except LLMAnalysisError as exc:
+                raise LLMAnalysisError(
+                    f"第 {transcript_index + 1}/{len(transcript_chunks)} 个访谈片段"
+                    f"语义整理失败：{exc}"
+                ) from exc
+            if progress_callback:
+                progress_callback(
+                    8 + int(2 * (transcript_index + 1) / len(transcript_chunks)),
+                    f"已完成 {transcript_index + 1}/{len(transcript_chunks)} 个访谈片段的语义整理",
+                )
     objective_batches = [
         objectives[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
         for index in range(0, len(objectives), OBJECTIVES_PER_ANALYSIS_REQUEST)
@@ -1172,6 +1459,7 @@ def analyze_rcm(
             progress_callback,
             historical_rcm,
             warning_callback,
+            semantic_summaries[transcript_index],
         )
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
@@ -1187,6 +1475,7 @@ def analyze_rcm(
             historical_rcm,
             warning_callback,
             batch_callback,
+            semantic_summaries,
         )
 
     merged = RCMRootAnalysis(

@@ -18,15 +18,24 @@ from backend.llm_analyzer import (
 )
 from backend.schemas import (
     EvidenceReference,
+    InterviewFact,
+    InterviewSemanticSummary,
     RCMObjective,
     RCMRootAnalysis,
     RCMRowAnalysis,
 )
 
+_REAL_SUMMARIZER = llm_analyzer._summarize_transcript_chunk
+
 
 @pytest.fixture(autouse=True)
-def clear_analysis_cache() -> None:
+def clear_analysis_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     llm_analyzer._clear_analysis_cache()
+    monkeypatch.setattr(
+        llm_analyzer,
+        "_summarize_transcript_chunk",
+        lambda transcript: InterviewSemanticSummary(),
+    )
 
 
 def _result(objective_no: str) -> RCMRowAnalysis:
@@ -1315,6 +1324,144 @@ def test_build_analysis_prompt_uses_review_mode_with_history_only() -> None:
     assert "不得对任何 RCM 控制目标作出风险归类或复核结论" in prompt
     assert "不得把历史记录当作本轮录音证据" in prompt
     assert "<historical_rcm>" in prompt
+
+
+def test_analysis_prompt_uses_summary_as_context_but_keeps_original_transcript() -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    summary = InterviewSemanticSummary(
+        facts=[
+            InterviewFact(
+                summary="受访者表示每月完成审批。",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="interview.wav",
+                        start=1,
+                        end=5,
+                        speaker="A",
+                        quote="每月完成审批",
+                    )
+                ],
+            )
+        ]
+    )
+
+    prompt = _build_analysis_prompt(
+        [_objective("1")],
+        transcript,
+        None,
+        summary,
+    )
+
+    assert "<interview_semantic_summary>" in prompt
+    assert "受访者表示每月完成审批" in prompt
+    assert "不得把整理摘要当作审计证据" in prompt
+    assert transcript in prompt
+
+
+def test_semantic_summary_requires_verifiable_original_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", _REAL_SUMMARIZER)
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    summary = InterviewSemanticSummary(
+        facts=[
+            InterviewFact(
+                summary="每月完成审批。",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        start=1,
+                        end=5,
+                        speaker="A",
+                        quote="每周完成审批",
+                    )
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: _FakeCompletionStream(
+                        summary.model_dump_json()
+                    )
+                )
+            )
+        ),
+    )
+
+    with pytest.raises(LLMAnalysisError, match="未通过结构或原文证据校验"):
+        llm_analyzer._summarize_transcript_chunk(transcript)
+
+
+def test_each_transcript_chunk_is_summarized_once_and_reused_across_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    summary = InterviewSemanticSummary(
+        facts=[
+            InterviewFact(
+                summary="受访者表示每月完成审批。",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="interview.wav",
+                        start=1,
+                        end=5,
+                        speaker="A",
+                        quote="每月完成审批",
+                    )
+                ],
+            )
+        ]
+    )
+    summarized_chunks: list[str] = []
+    forwarded_summaries: list[InterviewSemanticSummary | None] = []
+
+    def summarize(chunk: str) -> InterviewSemanticSummary:
+        summarized_chunks.append(chunk)
+        return summary
+
+    def run_request(
+        transcript_index: int,
+        objective_index: int,
+        transcript_chunk: str,
+        objective_batch: list[RCMObjective],
+        transcript_chunk_count: int,
+        objective_batch_count: int,
+        progress_callback: object,
+        historical_rcm: str | None = None,
+        warning_callback: object = None,
+        semantic_summary: InterviewSemanticSummary | None = None,
+    ) -> RCMRootAnalysis:
+        forwarded_summaries.append(semantic_summary)
+        return RCMRootAnalysis(
+            results=[_result(objective.objective_no) for objective in objective_batch]
+        )
+
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", summarize)
+    monkeypatch.setattr(llm_analyzer, "_run_analysis_request", run_request)
+
+    result = analyze_rcm([_objective("1"), _objective("2"), _objective("3")], transcript)
+
+    assert [row.objective_no for row in result.results] == ["1", "2", "3"]
+    assert summarized_chunks == [transcript]
+    assert forwarded_summaries == [summary, summary]
 
 
 def test_merge_change_type_prefers_new_deficiency() -> None:
