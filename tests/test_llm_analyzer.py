@@ -448,12 +448,12 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"source_name":"file name from transcript"' in captured["messages"][1]["content"]
     assert "访谈逐字稿" in captured["messages"][1]["content"]
     assert "访谈未提及、证据不足或无法核实本身不得判为缺陷" in captured["messages"][1]["content"]
-    assert "不得作缺陷/合规判定" in captured["messages"][1]["content"]
+    assert "频率未提及本身不能决定有效或缺陷" in captured["messages"][1]["content"]
     assert "不要求每个字段各自对应专属" in captured["messages"][1]["content"]
-    assert "全部填空字串" in captured["messages"][1]["content"]
+    assert "没有适用内容时使用空字串" in captured["messages"][1]["content"]
     assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
     assert "繁体中文" in captured["messages"][1]["content"]
-    assert "每个有归类内容的控制目标至少要有一段与该目标相关" in captured["messages"][1]["content"]
+    assert "每个有状态结论或证据不足的目标必须附" in captured["messages"][1]["content"]
 
 
 def test_qwen_stream_api_error_is_retried_and_diagnostics_are_logged(
@@ -710,10 +710,10 @@ def test_clears_unsupported_findings_after_evidence_repair(
     assert result.reference == ""
     assert result.evidence == []
     assert result.validation_warning == (
-        "该目标因缺乏有效录音证据，本轮未形成可用结论"
+        "该目标结论未通过录音证据或状态校验，本轮未形成可用结论"
     )
     assert len(warnings) == 1
-    assert "该目标因缺乏有效录音证据，本轮未形成可用结论" in warnings[0]
+    assert "该目标结论未通过录音证据或状态校验，本轮未形成可用结论" in warnings[0]
     assert warnings[0].endswith("1")
 
 
@@ -785,7 +785,9 @@ def test_openai_analysis_keeps_structured_outputs(
     monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-test")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     captured: dict[str, object] = {}
-    expected = RCMRootAnalysis(results=[_result("1")])
+    expected = RCMRootAnalysis(
+        results=[_result("1").model_copy(update={"control_objective": "1"})]
+    )
 
     def parse_completion(**kwargs: object) -> object:
         captured.update(kwargs)
@@ -1297,6 +1299,12 @@ def test_build_analysis_prompt_uses_first_pass_mode_without_history() -> None:
     assert "<rcm_objectives>" in prompt
     assert "<interview_transcript>" in prompt
     assert "<historical_rcm>" not in prompt
+    assert "【诊断与自主推断规则】" in prompt
+    assert "is_ai_inferred 必须为 true" in prompt
+    assert "is_insufficient_evidence=true" in prompt
+    assert "source_quote_snippets=[]" in prompt
+    assert "完全未提及" in prompt
+    assert prompt.rstrip().endswith("摘要仅辅助理解，不是证据。")
 
 
 def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript() -> None:
@@ -1308,7 +1316,7 @@ def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript
 
     assert "增量更新与重新归类" in prompt
     assert "不得把历史结论当作新访谈证据" in prompt
-    assert "访谈未说明实际控制频率时，不得作缺陷/合规判定" in prompt
+    assert "频率未提及本身不能决定有效或缺陷" in prompt
     assert "不要求受访者直接承认失败" in prompt
     assert "<historical_rcm>" in prompt
     assert "<interview_transcript>" in prompt
@@ -1324,6 +1332,37 @@ def test_build_analysis_prompt_uses_review_mode_with_history_only() -> None:
     assert "不得对任何 RCM 控制目标作出风险归类或复核结论" in prompt
     assert "不得把历史记录当作本轮录音证据" in prompt
     assert "<historical_rcm>" in prompt
+
+
+def test_merge_preserves_evidence_based_autonomous_diagnosis_without_frequency() -> None:
+    objective = _objective("1")
+    transcript_evidence = EvidenceReference(
+        source_id="recording-1",
+        start=1,
+        end=5,
+        speaker="A",
+        quote="付款未經主管審批",
+    )
+    partial = _result("1").model_copy(
+        update={
+            "control_objective": objective.control_objective,
+            "conclusion_status": "deficient",
+            "is_ai_inferred": True,
+            "source_quote_snippets": ["付款未經主管審批"],
+            "defects_identified": "付款未經主管審批，存在授權控制漏洞。",
+            "is_deficiency": True,
+            "deficiency": "付款未經主管審批，存在授權控制漏洞。",
+            "evidence": [transcript_evidence],
+        }
+    )
+
+    merged = _merge_analysis_rows(objective, [partial])
+
+    assert merged.control_frequency == ""
+    assert merged.conclusion_status == "deficient"
+    assert merged.is_ai_inferred is True
+    assert merged.is_deficiency is True
+    assert merged.defects_identified == "付款未經主管審批，存在授權控制漏洞。"
 
 
 def test_analysis_prompt_uses_summary_as_context_but_keeps_original_transcript() -> None:
@@ -1360,6 +1399,164 @@ def test_analysis_prompt_uses_summary_as_context_but_keeps_original_transcript()
     assert "受访者表示每月完成审批" in prompt
     assert "不得把整理摘要当作审计证据" in prompt
     assert transcript in prompt
+
+
+def test_validates_diagnosis_branches_and_quote_snippets() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每笔付款均由主管事前审批"
+    )
+    evidence = EvidenceReference(
+        source_id="recording-1",
+        source_name="interview.wav",
+        start=1,
+        end=5,
+        speaker="A",
+        quote="每笔付款均由主管事前审批",
+    )
+
+    effective = RCMRowAnalysis(
+        objective_no="1",
+        rcm_id="1",
+        control_objective="审批控制",
+        conclusion_status="effective",
+        is_ai_inferred=False,
+        source_quote_snippets=["每笔付款均由主管事前审批"],
+        current_control_activities="主管事前审批每笔付款",
+        control_frequency="每笔",
+        walkthrough_document="付款前由主管审批",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="00:00:01-00:00:05",
+        evidence=[evidence],
+    )
+    deficient = RCMRowAnalysis(
+        objective_no="1",
+        rcm_id="1",
+        control_objective="审批控制",
+        conclusion_status="deficient",
+        is_ai_inferred=True,
+        source_quote_snippets=["每笔付款均由主管事前审批"],
+        defects_identified="付款执行存在未经事前审批的情形。",
+        current_control_activities="访谈事实被用于推断控制执行存在漏洞",
+        control_frequency="每笔",
+        walkthrough_document="结合访谈事实进行逻辑判断",
+        control_gap="实际执行未能确保每笔付款事前审批",
+        deficiency="付款执行存在未经事前审批的情形。",
+        is_deficiency=True,
+        reference="00:00:01-00:00:05",
+        evidence=[evidence],
+    )
+    insufficient = RCMRowAnalysis(
+        objective_no="1",
+        rcm_id="1",
+        control_objective="审批控制",
+        is_insufficient_evidence=True,
+        source_quote_snippets=["每笔付款均由主管事前审批"],
+        current_control_activities="受访者仅概括提及审批",
+        control_frequency="",
+        walkthrough_document="",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="00:00:01-00:00:05",
+        evidence=[evidence],
+    )
+    unmentioned = RCMRowAnalysis(
+        objective_no="1",
+        rcm_id="1",
+        control_objective="审批控制",
+        current_control_activities="",
+        control_frequency="",
+        walkthrough_document="",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        evidence=[],
+    )
+
+    assert _validate_analysis(RCMRootAnalysis(results=[effective]), [objective], transcript).results[0].conclusion_status == "effective"
+    validated_deficient = _validate_analysis(
+        RCMRootAnalysis(results=[deficient]), [objective], transcript
+    ).results[0]
+    assert validated_deficient.is_deficiency is True
+    assert validated_deficient.defects_identified == deficient.deficiency
+    assert _validate_analysis(
+        RCMRootAnalysis(results=[insufficient]), [objective], transcript
+    ).results[0].conclusion_status is None
+    assert _validate_analysis(
+        RCMRootAnalysis(results=[unmentioned]), [objective], transcript
+    ).results[0].source_quote_snippets == []
+
+
+def test_rejects_inconsistent_or_unverifiable_diagnosis_states() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每笔付款均由主管事前审批"
+    )
+    inconsistent_unmentioned = RCMRowAnalysis(
+        objective_no="1",
+        rcm_id="1",
+        control_objective="审批控制",
+        current_control_activities="主管审批付款",
+        control_frequency="每笔",
+        walkthrough_document="访谈描述了审批",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        evidence=[],
+    )
+
+    with pytest.raises(LLMAnalysisError, match="invalid RCM diagnosis state"):
+        _validate_analysis(
+            RCMRootAnalysis(results=[inconsistent_unmentioned]),
+            [objective],
+            transcript,
+        )
+
+    invalid_snippet = RCMRowAnalysis(
+        objective_no="1",
+        rcm_id="1",
+        control_objective="审批控制",
+        conclusion_status="effective",
+        source_quote_snippets=["每周均由主管审批"],
+        current_control_activities="主管审批付款",
+        control_frequency="每笔",
+        walkthrough_document="访谈描述了审批",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        evidence=[
+            EvidenceReference(
+                source_id="recording-1",
+                start=1,
+                end=5,
+                speaker="A",
+                quote="每笔付款均由主管事前审批",
+            )
+        ],
+    )
+    with pytest.raises(LLMAnalysisError, match="invalid RCM diagnosis state"):
+        _validate_analysis(
+            RCMRootAnalysis(results=[invalid_snippet]),
+            [objective],
+            transcript,
+        )
 
 
 def test_semantic_summary_requires_verifiable_original_evidence(

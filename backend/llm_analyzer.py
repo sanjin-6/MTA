@@ -9,7 +9,7 @@ from collections import OrderedDict
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import ValidationError
@@ -57,6 +57,9 @@ _MISSING_PLAYABLE_EVIDENCE_ERROR = (
 )
 _INVALID_PLAYABLE_EVIDENCE_ERROR = (
     "The model returned evidence that could not be verified against the transcript: "
+)
+_INVALID_DIAGNOSIS_ERROR = (
+    "The model returned an invalid RCM diagnosis state: "
 )
 _RESPONSE_TYPE = TypeVar("_RESPONSE_TYPE")
 
@@ -289,20 +292,146 @@ def _validate_analysis(
                 evidence_problems.setdefault(result.objective_no, []).append(
                     "quoted text does not match the transcript"
                 )
+        has_diagnosis_contract = bool(
+            result.control_objective
+            or result.conclusion_status is not None
+            or result.is_ai_inferred
+            or result.is_insufficient_evidence
+            or result.source_quote_snippets
+            or result.defects_identified
+        )
+        if has_diagnosis_contract:
+            expected_objective = next(
+                objective.control_objective
+                for objective in objectives
+                if objective.objective_no == result.objective_no
+            )
+            if result.control_objective != expected_objective:
+                evidence_problems.setdefault(result.objective_no, []).append(
+                    "control objective does not match the RCM"
+                )
+            status = result.conclusion_status
+            if status in {"effective", "deficient"}:
+                if result.is_insufficient_evidence:
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "concluded diagnosis is also marked as insufficient"
+                    )
+                if not result.source_quote_snippets:
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "concluded diagnosis has no source quote snippets"
+                    )
+                if status == "deficient" and not result.defects_identified:
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "deficient diagnosis has no defect description"
+                    )
+                if status == "deficient" and not result.is_deficiency:
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "deficient status does not match is_deficiency"
+                    )
+                if status == "effective" and (
+                    result.defects_identified or result.deficiency or result.is_deficiency
+                ):
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "effective diagnosis contains a defect"
+                    )
+            elif result.is_insufficient_evidence:
+                if (
+                    result.is_ai_inferred
+                    or result.is_deficiency
+                    or result.defects_identified
+                    or result.deficiency
+                    or result.updated_status
+                    or result.change_type
+                ):
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "insufficient diagnosis contains a conclusion"
+                    )
+                if not result.source_quote_snippets:
+                    evidence_problems.setdefault(result.objective_no, []).append(
+                        "insufficient diagnosis has no source quote snippets"
+                    )
+            elif (
+                result.is_ai_inferred
+                or result.source_quote_snippets
+                or result.evidence
+                or _has_classified_findings_without_evidence(
+                    result.model_copy(update={"evidence": []})
+                )
+            ):
+                evidence_problems.setdefault(result.objective_no, []).append(
+                    "unmentioned objective contains diagnosis data"
+                )
+
+        if has_diagnosis_contract and (
+            result.conclusion_status in {"effective", "deficient"}
+            or result.is_insufficient_evidence
+        ):
+            evidence_quotes = [
+                _normalize_evidence_text(evidence.quote)
+                for evidence in result.evidence
+            ]
+            if any(
+                not _normalize_evidence_text(snippet)
+                or not any(
+                    _normalize_evidence_text(snippet) in quote
+                    for quote in evidence_quotes
+                )
+                for snippet in result.source_quote_snippets
+            ):
+                evidence_problems.setdefault(result.objective_no, []).append(
+                    "source quote snippets do not match verified evidence"
+                )
     if evidence_problems:
         has_missing = any(
             "classified findings have no evidence" in messages
+            or "has no source quote snippets" in messages
+            for messages in evidence_problems.values()
+        )
+        has_invalid_diagnosis = any(
+            any(
+                message
+                in {
+                    "control objective does not match the RCM",
+                    "concluded diagnosis is also marked as insufficient",
+                    "deficient diagnosis has no defect description",
+                    "deficient status does not match is_deficiency",
+                    "effective diagnosis contains a defect",
+                    "insufficient diagnosis contains a conclusion",
+                    "unmentioned objective contains diagnosis data",
+                    "source quote snippets do not match verified evidence",
+                }
+                for message in messages
+            )
             for messages in evidence_problems.values()
         )
         raise _EvidenceValidationError(
             (
-                _MISSING_PLAYABLE_EVIDENCE_ERROR
-                if has_missing
-                else _INVALID_PLAYABLE_EVIDENCE_ERROR
+                _INVALID_DIAGNOSIS_ERROR
+                if has_invalid_diagnosis
+                else (
+                    _MISSING_PLAYABLE_EVIDENCE_ERROR
+                    if has_missing
+                    else _INVALID_PLAYABLE_EVIDENCE_ERROR
+                )
             ),
             evidence_problems,
         )
     for result in analysis.results:
+        result.rcm_id = result.objective_no
+        if result.conclusion_status == "deficient":
+            result.is_deficiency = True
+            result.deficiency = result.defects_identified or ""
+            result.updated_status = "缺陷"
+        elif result.conclusion_status == "effective":
+            result.is_deficiency = False
+            result.deficiency = ""
+            result.updated_status = "合规"
+        elif result.is_insufficient_evidence:
+            result.is_deficiency = False
+            result.deficiency = ""
+            result.defects_identified = None
+            result.updated_status = ""
+            result.change_type = ""
         for evidence in result.evidence:
             evidence.source_name = source_names.get(
                 evidence.source_id, evidence.source_name
@@ -317,7 +446,7 @@ def validate_analysis_evidence(
     objectives = [
         RCMObjective(
             objective_no=result.objective_no,
-            control_objective="",
+            control_objective=result.control_objective,
             key_procedure="",
             worksheet_row=index,
         )
@@ -341,7 +470,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-frequency-defect-semantic-summary-v4",
+        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v5",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -389,6 +518,9 @@ def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
         or result.walkthrough_document
         or result.control_gap
         or result.deficiency
+        or result.conclusion_status is not None
+        or result.is_insufficient_evidence
+        or result.source_quote_snippets
         or result.is_deficiency
         or result.updated_status
         or result.change_type
@@ -404,7 +536,7 @@ def _clear_unplayable_findings(
     *,
     invalid_objectives: set[str],
     preserve_historical_status: bool,
-    warning_prefix: str = "该目标因缺乏有效录音证据，本轮未形成可用结论",
+    warning_prefix: str = "该目标结论未通过录音证据或状态校验，本轮未形成可用结论",
 ) -> RCMRootAnalysis:
     cleaned_results = []
     for result in analysis.results:
@@ -418,6 +550,11 @@ def _clear_unplayable_findings(
             "control_gap": "",
             "deficiency": "",
             "is_deficiency": False,
+            "conclusion_status": None,
+            "is_ai_inferred": False,
+            "is_insufficient_evidence": False,
+            "source_quote_snippets": [],
+            "defects_identified": None,
             "reference": "",
             "evidence": [],
         }
@@ -441,41 +578,23 @@ _FIRST_PASS_INSTRUCTION = (
     "你是港资／外资企业内审工作底稿助理。输入只包含完整访谈的一段内容和一批 RCM 控制目标。"
     "请只基于当前片段中的直接证据分析；其他访谈片段会由系统分别分析后合并，"
     "不可因当前片段未提及某事项就推断完整访谈也未提及。请严格按以下四步处理当前片段："
-    "1）先阅读完整逐字稿；2）依照输入 RCM 的原始顺序，逐条对照 Control objective "
-    "及 Key Procedure，将逐字稿中有直接证据支持的内容归类至 Current Control Activities "
-    "及 Frequency of control activities；3）结合已提取的活动和频率与控制目标比较，识别"
-    "有访谈证据支持的控制差距及 Deficiency；4）填写 Walkthrough document 和 Reference。"
-    "本轮没有历史底稿，属于常规首次归类：historical_status 一律填空字串；updated_status "
-    "依据结论填「合规」或「缺陷」；change_type 在识别到缺陷时填「新增缺陷」，否则填「无变动」。"
-    "若访谈未说明实际控制频率，则 updated_status、change_type、deficiency 留空且不得判定合规或缺陷；"
-    "必须遵守以下证据及空值规则：所有判断只能依据访谈逐字稿，RCM 目标和程序只用于"
-    "确定匹配范围，不能当作企业实际执行控制的证据。Current Control Activities 应客观"
-    "摘录或忠实概述受访者明确描述的现行做法，不得补充逐字稿没有提及的审批、复核、"
-    "文件或系统控制；Frequency 只填写逐字稿明确说明的频率（如每月、每年、按需、单次、"
-    "季度），未说明则填空字串，不得推断。不得引入法规、行业惯例或模型自创的应执行频率作为基准；"
-    "只根据 RCM 控制目标本身及访谈明确描述的实际控制活动和频率，判断实际做法是否与目标存在事实差距。"
-    "若目标/程序未明确要求某个频率，不得自行设定频率门槛。若逐字稿完全没有提及与某控制目标相关的信息，"
-    "Current Control Activities、Frequency、Walkthrough document、Control gap、"
-    "Deficiency 及 Reference 全部填空字串，is_deficiency 填 false。若当前访谈片段"
-    "有相关控制信息，"
-    "访谈未提及、证据不足或无法核实本身不得判为缺陷。若访谈未提及实际控制频率，"
-    "control_frequency 留空；该目标本轮不得作缺陷/合规判定，deficiency、updated_status、"
-    "change_type 留空且 is_deficiency 为 false，但仍可归类录音明确支持的实际控制活动、"
-    "walkthrough、control gap 和 reference。若访谈已说明实际频率，则结合控制目标、"
-    "明确描述的实际控制活动及频率判断是否存在事实差距；即使受访者没有直接说“未达标”，"
-    "只要录音所述事实足以表明活动或频率与控制目标不一致，即可填写具体 Deficiency 并将"
-    "is_deficiency 设为 true。不得仅因没有外部频率基准而自行假设缺陷；如果目标没有规定"
-    "频率含义，不能单凭实际频率数值判缺陷。没有足够事实差距时 deficiency 填「无」、"
-    "is_deficiency 填 false。Control gap 只描述访谈证据明确显示的实际差异。Walkthrough document 应以"
-    "繁体中文简洁记录访谈所述的流程/执行方式，不增加未提及事实。Reference 只引用逐字稿"
-    "中可用的时间戳区间；没有可用时间戳则留空，不得编造引用。所有文字字段使用繁体中文"
-    "及港资／外资内审底稿用语；保留客观、审慎措辞，不推定缺陷等级。"
-    "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote）；"
-    "start/end 是该录音内以秒为单位的数字，不得编造或跨录音拼接；"
-    "同一条分析可引用多个录音。每个有归类内容的控制目标至少要有一段与该目标相关且可核验的录音"
-    "evidence；同一段或多段相关证据可共同支持该目标的归类，不要求每个字段各自对应专属 evidence。"
-    "若找不到相关直接证据，清空这些归类字段、将 is_deficiency 设为 false，"
-    "并将 evidence 设为空数组。"
+    "1）先阅读完整逐字稿；2）依照输入 RCM 原始顺序，将相关访谈事实归类至控制活动、频率和走访记录；"
+    "3）对照目标要求和原文事实，判断合规、缺陷或证据不足；4）填写控制差距、缺陷说明与可回听证据。"
+    "所有判断须以当前录音中与该目标相关的事实为基础；RCM 目标只定义评估标准，不能代替实际执行证据。"
+    "本轮没有历史底稿，属于常规首次归类；"
+    "可结合上下文进行自主逻辑推断，但须说明推断依据并将 is_ai_inferred 设为 true；"
+    "受访者原文已直接明确结论时设为 false。不得引入法规、行业惯例、外部频率基准或目标未规定的要求。"
+    "control_frequency 仅填写原文明确提及的频率，不能自行补全；频率缺失本身既不证明有效，也不证明缺陷。"
+    "如原文事实足以依据 RCM 目标判断，即使未直接说出结论，也可推断 effective 或 deficient；"
+    "若相关信息真实存在但过于含糊、缺漏而无法合理推断，必须标记证据不足并留空结论；"
+    "若当前片段完全未涉及该目标，必须视为未提及，不得推断，也不得借用其他访谈片段或历史底稿的证据。"
+    "本轮没有历史底稿时 historical_status 留空；结论状态映射至 updated_status，"
+    "缺陷映射至 deficiency，is_deficiency 与 conclusion_status 保持一致。"
+    "Current Control Activities、Walkthrough document、Control gap 和 Deficiency 不得陈述录音未支持的事实。"
+    "Reference 与 source_quote_snippets 必须对应原始逐字稿。每个有状态结论或证据不足的目标必须附"
+    "至少一项可核验 evidence；只在完全未提及时 evidence 和 source_quote_snippets 才为空数组。"
+    "同一段或多段相关证据可共同支持该目标，不要求每个字段各自对应专属证据。"
+    "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎，不推定缺陷等级。"
 )
 
 _INCREMENTAL_INSTRUCTION = (
@@ -486,14 +605,12 @@ _INCREMENTAL_INSTRUCTION = (
     "是否带来新的风险点或补充了新的控制活动证据；"
     "3）对每个控制点分别输出 historical_status（历史底稿中的既有状态）、updated_status（结合新访谈后的状态）、"
     "change_type（无变动/状态修正/新增缺陷）以及缺陷描述与证据溯源。"
-    "不得把历史结论当作新访谈证据。只有新访谈提供了直接录音证据时，才填写本轮归类字段、"
-    "updated_status 与 change_type；当前片段没有直接证据的条目，除 historical_status 可原样记录"
-    "历史状态外，其余归类字段、updated_status 与 change_type 全部留空。"
-    "访谈未说明实际控制频率时，不得作缺陷/合规判定，deficiency、updated_status、change_type 留空；"
-    "证据规则与首次归类相同：所有判断只能依据访谈逐字稿，不得把 RCM 目标或历史结论本身当作证据；"
-    "不得引入法规、行业惯例或自行设定的频率基准。访谈未说明实际控制频率时，不得作缺陷/合规判定，"
-    "但仍可归类录音明确支持的其他内容；只有明确描述的活动/频率与控制目标存在事实差距时才可判缺陷，"
-    "不要求受访者直接承认失败。"
+    "不得把历史结论当作新访谈证据。只有当前新访谈中存在与目标相关的可核验录音证据，"
+    "才可填写本轮结论、source_quote_snippets 和 evidence；不可因当前片段未提及某事项就推断完整访谈也未提及。"
+    "须依据访谈事实与 RCM 目标判断 effective、deficient 或证据不足；允许有依据的自主逻辑推断并正确标记，"
+    "不得引入法规、行业惯例、外部频率基准或目标未规定的要求。频率未提及本身不能决定有效或缺陷；"
+    "只要录音事实足以表明与目标存在差距，不要求受访者直接承认失败。"
+    "证据不足时状态留空，完全未提及时不输出任何新归类。历史状态仅可原样填入 historical_status。"
     "每个有归类内容的控制目标至少要有一段与该目标相关且可核验的录音 evidence；"
     "同一段或多段相关证据可共同支持该目标的归类，不要求每个字段各自对应一条专属 evidence。"
     "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
@@ -506,20 +623,43 @@ _REVIEW_INSTRUCTION = (
     "由于没有录音证据，本轮不得对任何 RCM 控制目标作出风险归类或复核结论。"
     "只可将历史底稿中原样记录的状态填入 historical_status 作为历史信息；"
     "updated_status、change_type、current_control_activities、control_frequency、"
-    "walkthrough_document、control_gap、deficiency、reference 全部留空，is_deficiency 设为 false，"
-    "evidence 使用空数组。不得把历史记录当作本轮录音证据或新的诊断结论。"
+    "walkthrough_document、control_gap、deficiency、reference 全部留空，conclusion_status 设为 null，"
+    "is_ai_inferred 与 is_insufficient_evidence 设为 false，source_quote_snippets、evidence 为空数组，"
+    "is_deficiency 设为 false。不得把历史记录当作本轮录音证据或新的诊断结论。"
     "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
 )
 
 _OUTPUT_JSON_EXAMPLE = (
     '{"results":[{"objective_no":"exact RCM identifier",'
-    '"rcm_id":"控制点编号","historical_status":"string","updated_status":"string",'
+    '"rcm_id":"控制点编号","control_objective":"原始控制目标","conclusion_status":"effective|deficient|null",'
+    '"is_ai_inferred":false,"is_insufficient_evidence":false,'
+    '"source_quote_snippets":["逐字稿原话片段"],"defects_identified":null,'
+    '"historical_status":"string","updated_status":"string",'
     '"change_type":"无变动|状态修正|新增缺陷","current_control_activities":"string",'
     '"control_frequency":"string","walkthrough_document":"string","control_gap":"string",'
     '"deficiency":"string","is_deficiency":false,"reference":"string",'
     '"evidence":[{"source_id":"source id from transcript",'
     '"source_name":"file name from transcript","speaker":"说话人","quote":"原话",'
     '"start":0.0,"end":5.0}],"validation_warning":""}]}'
+)
+
+_DIAGNOSIS_AND_INFERENCE_RULES = (
+    "【诊断与自主推断规则】"
+    "1. 自主推断与标记：当访谈提及某控制目标相关内容时，可基于原文事实及该 RCM 目标的明确要求"
+    "自主判断 effective 或 deficient。凡结论包含 AI 自主逻辑推断，is_ai_inferred 必须为 true；"
+    "结论由受访者原话直接明确陈述时为 false。不得仅凭目标本身、沉默或外部标准下结论；"
+    "访谈未提及、证据不足或无法核实本身不得判为缺陷。频率未提及本身不能决定有效或缺陷。"
+    "2. 证据不足与状态留空：若识别到目标相关内容但信息匮乏、含糊，无法合理推断，"
+    "conclusion_status 必须为 null，is_insufficient_evidence=true，is_ai_inferred=false；"
+    "提取相关原话到 source_quote_snippets，并提供可核验 evidence。不得用猜测填补证据。"
+    "3. 完全未提及：若当前逐字稿片段完全没有涉及该控制目标，conclusion_status=null，"
+    "is_insufficient_evidence=false，is_ai_inferred=false，source_quote_snippets=[]，evidence=[]；"
+    "所有新归类字段留空，不得无中生有地推断风险或合规。"
+    "4. 有效/缺陷结论：effective 或 deficient 必须有与该目标相关的原始录音 evidence 和"
+    "source_quote_snippets；deficient 必须填写 defects_identified。status、is_deficiency、"
+    "updated_status、deficiency、defects_identified 必须互相一致。"
+    "source_quote_snippets 中每段原话必须能在相应 evidence.quote 及原始逐字稿中找到；"
+    "摘要仅辅助理解，不是证据。"
 )
 
 
@@ -556,14 +696,14 @@ def _build_analysis_prompt(
         "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围，speaker 为说话人、"
         "quote 必须是该说话人在对应时间范围内的逐字稿原文，不可改写或编造。"
         "每个有归类内容的控制目标至少提供一段相关录音证据即可，不要求每个字段各自对应专属证据。"
-        "访谈未说明实际控制频率时，deficiency、updated_status、change_type 留空且 is_deficiency 为 false；"
-        "不得作缺陷/合规判定。"
         "validation_warning 是后端专用字段，模型必须留空。所有文字字段均必须存在且为字串；"
         "没有适用内容时使用空字串，"
         "不要填写「未提及」或自行添加解释；is_deficiency 必须为 JSON 布林值。字段分别对应 RCM "
         "表格的 Current Control Activities、Frequency of control activities、Walkthrough "
-        "document、Control gap、Deficiency 与 Reference；Control objective 由原始 RCM 保留，"
+        "document、Control gap、Deficiency 与 Reference；control_objective 必须与输入 RCM 原文完全一致，"
         "不得改写。rcm_id 使用该控制点在 RCM 中的编号，与 objective_no 一致。"
+        "conclusion_status 必须为 effective、deficient 或 JSON null；source_quote_snippets 为逐字稿原话数组，"
+        "defects_identified 无缺陷时为 null。"
     )
 
     parts: list[str] = [
@@ -589,6 +729,7 @@ def _build_analysis_prompt(
             "不得照抄摘要中不存在或无法在原稿找到的内容。不得改变受访者原意、补充推断或把计划描述成已执行。"
         )
     parts.append(f"<interview_transcript>\n{transcript}\n</interview_transcript>")
+    parts.append(_DIAGNOSIS_AND_INFERENCE_RULES)
     return "\n\n".join(parts)
 
 
@@ -944,6 +1085,7 @@ def _analyze_rcm_batch(
                 if exc.prefix not in {
                     _MISSING_PLAYABLE_EVIDENCE_ERROR,
                     _INVALID_PLAYABLE_EVIDENCE_ERROR,
+                    _INVALID_DIAGNOSIS_ERROR,
                 }:
                     raise
                 if progress_callback:
@@ -960,7 +1102,10 @@ def _analyze_rcm_batch(
                                 "不要求每个字段各自对应一条专属证据。证据必须引用当前逐字稿中实际存在的 "
                                 "source_id、时间范围、说话人和原话；"
                                 "不得推测或编造。若无法找到直接证据，请清空该项所有归类字段，"
-                                "is_deficiency 设为 false，evidence 使用空数组。"
+                                "conclusion_status 设为 null，is_ai_inferred 与 is_insufficient_evidence 设为 false，"
+                                "source_quote_snippets、evidence 使用空数组，is_deficiency 设为 false。"
+                                "若属于证据不足分支，必须保留相关原话片段和可核验证据并将 "
+                                "is_insufficient_evidence 设为 true；不得将其改成缺陷或合规结论。"
                                 "仍须严格遵守原输出 schema 和控制目标顺序。"
                             ),
                         },
@@ -978,7 +1123,7 @@ def _analyze_rcm_batch(
                         )
                         if warning_callback:
                             warning_callback(
-                                "该目标因缺乏有效录音证据，本轮未形成可用结论："
+                                "该目标结论未通过录音证据或状态校验，本轮未形成可用结论："
                                 + "、".join(sorted(invalid_objectives))
                             )
                         analysis = _clear_unplayable_findings(
@@ -1159,9 +1304,22 @@ def _merge_analysis_rows(
     objective: RCMObjective,
     partial_rows: list[RCMRowAnalysis],
 ) -> RCMRowAnalysis:
-    deficiency_rows = [row for row in partial_rows if row.is_deficiency]
+    diagnosis_rows = [
+        row
+        for row in partial_rows
+        if row.conclusion_status in {"effective", "deficient"}
+    ]
+    deficient_rows = [
+        row for row in diagnosis_rows if row.conclusion_status == "deficient"
+    ]
+    deficiency_rows = deficient_rows or [
+        row for row in partial_rows if row.is_deficiency
+    ]
     deficiency = _merge_text(
-        [row.deficiency for row in deficiency_rows],
+        [
+            row.defects_identified or row.deficiency
+            for row in deficiency_rows
+        ],
         ignore_none=True,
     )
     if not deficiency and not deficiency_rows:
@@ -1180,9 +1338,41 @@ def _merge_analysis_rows(
         for row in partial_rows
         if not _frequency_was_not_reported(row.control_frequency)
     ]
+    if deficient_rows:
+        conclusion_status: Literal["effective", "deficient"] | None = "deficient"
+    elif any(row.conclusion_status == "effective" for row in diagnosis_rows):
+        conclusion_status = "effective"
+    else:
+        conclusion_status = None
+    is_insufficient_evidence = bool(
+        conclusion_status is None
+        and any(row.is_insufficient_evidence for row in partial_rows)
+    )
+    source_quote_snippets = list(
+        dict.fromkeys(
+            snippet
+            for row in partial_rows
+            for snippet in row.source_quote_snippets
+        )
+    )
     merged = RCMRowAnalysis(
         objective_no=objective.objective_no,
         rcm_id=_merge_text([row.rcm_id for row in partial_rows]) or objective.objective_no,
+        control_objective=next(
+            (row.control_objective for row in partial_rows if row.control_objective),
+            "",
+        ),
+        conclusion_status=conclusion_status,
+        is_ai_inferred=any(
+            row.is_ai_inferred for row in diagnosis_rows
+        ),
+        is_insufficient_evidence=is_insufficient_evidence,
+        source_quote_snippets=source_quote_snippets,
+        defects_identified=(
+            deficiency
+            if conclusion_status == "deficient"
+            else None
+        ),
         historical_status=_merge_text([row.historical_status for row in partial_rows]),
         updated_status=_merge_text([row.updated_status for row in partial_rows]),
         change_type=_merge_change_type([row.change_type for row in partial_rows]),
@@ -1195,7 +1385,9 @@ def _merge_analysis_rows(
         ),
         control_gap=_merge_text([row.control_gap for row in partial_rows]),
         deficiency=deficiency,
-        is_deficiency=bool(deficiency_rows),
+        is_deficiency=conclusion_status == "deficient" or (
+            conclusion_status is None and bool(deficiency_rows)
+        ),
         reference=_merge_text(
             [row.reference for row in partial_rows],
             ignore_none=True,
@@ -1207,13 +1399,18 @@ def _merge_analysis_rows(
     )
     if _frequency_was_not_reported(merged.control_frequency):
         merged = merged.model_copy(update={"control_frequency": ""})
-    if not merged.control_frequency:
+    if (
+        not merged.control_frequency
+        and merged.conclusion_status is None
+        and not merged.is_insufficient_evidence
+    ):
         merged = merged.model_copy(
             update={
                 "updated_status": "",
                 "change_type": "",
                 "deficiency": "",
                 "is_deficiency": False,
+                "defects_identified": None,
             }
         )
     return merged
@@ -1489,4 +1686,12 @@ def analyze_rcm(
     )
     if progress_callback and total_requests > 1:
         progress_callback(95, "所有访谈分段已完成，正在合并并校验证据")
-    return _validate_analysis(merged, objectives, transcript)
+    validated = _validate_analysis(merged, objectives, transcript)
+    objective_by_id = {
+        objective.objective_no: objective
+        for objective in objectives
+    }
+    for result in validated.results:
+        if not result.control_objective:
+            result.control_objective = objective_by_id[result.objective_no].control_objective
+    return validated

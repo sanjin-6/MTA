@@ -373,9 +373,18 @@ export default function StepFourTrace({
                     {result.is_deficiency
                       ? "识别到缺陷"
                       : isRcmDefectAssessmentPending(result)
-                        ? "频率未提及，未判断缺陷"
-                        : "未识别到明确缺陷"}
+                        ? result.is_insufficient_evidence
+                          ? "证据不足，状态未判定"
+                          : "频率未提及，未判断缺陷"
+                        : result.conclusion_status === "effective"
+                          ? "判定有效"
+                          : "未识别到明确缺陷"}
                   </span>
+                  {result.is_ai_inferred && (
+                    <span className="rounded-full bg-violet-50 px-2.5 py-1 text-[11px] font-bold text-violet-700">
+                      AI 推断
+                    </span>
+                  )}
                 </div>
                 <h2 className="mt-2 text-sm font-bold leading-6 text-slate-900">{objective?.control_objective || `RCM 控制目标 ${result.objective_no}`}</h2>
                 {objective?.key_procedure && <p className="mt-1 text-xs text-slate-500">关键程序：{objective.key_procedure}</p>}

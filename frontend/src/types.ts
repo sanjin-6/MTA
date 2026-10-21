@@ -43,6 +43,12 @@ export interface VoiceprintProfile {
 export interface RCMRowAnalysis {
   objective_no: string;
   rcm_id?: string;
+  control_objective?: string;
+  conclusion_status?: "effective" | "deficient" | null;
+  is_ai_inferred?: boolean;
+  is_insufficient_evidence?: boolean;
+  source_quote_snippets?: string[];
+  defects_identified?: string | null;
   historical_status?: string;
   updated_status?: string;
   change_type?: string;

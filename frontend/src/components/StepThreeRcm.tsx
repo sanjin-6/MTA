@@ -470,7 +470,8 @@ export default function StepThreeRcm({
                           </span>
                         ) : result && classified && isRcmDefectAssessmentPending(result) ? (
                           <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-semibold leading-4 text-amber-800">
-                            <Clock3 size={13} className="shrink-0" />频率未提及，未判断缺陷
+                            <Clock3 size={13} className="shrink-0" />
+                            {result.is_insufficient_evidence ? "证据不足，状态未判定" : "频率未提及，未判断缺陷"}
                           </span>
                         ) : result && classified ? (
                           <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-bold ${result.is_deficiency ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
@@ -480,6 +481,11 @@ export default function StepThreeRcm({
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-500">
                             <Circle size={12} />{analysis ? "无证据，未归类" : "待诊断"}
+                          </span>
+                        )}
+                        {result?.is_ai_inferred && (
+                          <span className="ml-1 inline-flex rounded-full bg-violet-50 px-2 py-1 text-[11px] font-semibold text-violet-700">
+                            AI 推断
                           </span>
                         )}
                       </td>

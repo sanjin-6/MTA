@@ -132,6 +132,38 @@ describe("transcript workflow", () => {
       expect(filterRcmObjectives(objectives, evidenceResults, "财务经理", "all").map((item) => item.objective_no))
         .toEqual(["B1"]);
     });
+
+    it("uses explicit diagnosis statuses and keeps insufficient evidence unassessed", () => {
+      const diagnosisResults: RCMRowAnalysis[] = [
+        {
+          ...results[0],
+          conclusion_status: "effective",
+          is_ai_inferred: true,
+        },
+        {
+          ...results[1],
+          conclusion_status: "deficient",
+          is_ai_inferred: false,
+          is_deficiency: true,
+        },
+        {
+          ...results[2],
+          conclusion_status: null,
+          is_insufficient_evidence: true,
+          source_quote_snippets: ["相關但含糊的訪談原話"],
+        },
+      ];
+      expect(summarizeRcm(objectives.slice(0, 3), diagnosisResults)).toEqual({
+        total: 3,
+        diagnosed: 3,
+        compliant: 1,
+        risks: 1,
+        pending: 0,
+      });
+      expect(filterRcmObjectives(objectives, diagnosisResults, "", "unassessed").map(
+        (item) => item.objective_no,
+      )).toEqual(["B3"]);
+    });
   });
 
   it("keeps evidence playback within the dialogue context interval", () => {

@@ -120,8 +120,13 @@ export default function StepFourExport({
                     {result.is_deficiency
                       ? result.deficiency || "识别到缺陷"
                       : isRcmDefectAssessmentPending(result)
-                        ? "频率未提及，未判断缺陷"
-                        : "未识别到明确缺陷"}
+                        ? result.is_insufficient_evidence
+                          ? "证据不足，状态未判定"
+                          : "频率未提及，未判断缺陷"
+                        : result.conclusion_status === "effective"
+                          ? "判定有效"
+                          : "未识别到明确缺陷"}
+                    {result.is_ai_inferred && <span className="ml-1 text-violet-700">（AI 推断）</span>}
                   </td>
                   <td className="border-b border-slate-100 px-3 py-3">
                     {result.evidence.length

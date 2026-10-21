@@ -12,11 +12,18 @@ export function hasRcmClassification(result: RCMRowAnalysis): boolean {
     result.reference ||
     result.updated_status ||
     result.change_type ||
+    result.conclusion_status != null ||
+    result.is_insufficient_evidence ||
+    (result.source_quote_snippets?.length ?? 0) > 0 ||
     result.is_deficiency,
   );
 }
 
 export function isRcmDefectAssessmentPending(result: RCMRowAnalysis): boolean {
+  if (result.conclusion_status === "effective" || result.conclusion_status === "deficient") {
+    return false;
+  }
+  if (result.is_insufficient_evidence) return true;
   return Boolean(
     hasRcmClassification(result) &&
     !result.is_deficiency &&
@@ -37,8 +44,11 @@ export function summarizeRcm(
     const result = byId.get(objective.objective_no);
     if (!result || !hasRcmClassification(result)) continue;
     diagnosed += 1;
-    if (result.is_deficiency) risks += 1;
-    else if (!isRcmDefectAssessmentPending(result)) compliant += 1;
+    if (result.conclusion_status === "deficient" || result.is_deficiency) risks += 1;
+    else if (
+      result.conclusion_status === "effective" ||
+      !isRcmDefectAssessmentPending(result)
+    ) compliant += 1;
   }
   return {
     total: objectives.length,
@@ -80,9 +90,14 @@ export function filterRcmObjectives(
       case "diagnosed":
         return Boolean(result && classified);
       case "compliant":
-        return Boolean(result && classified && !result.is_deficiency && !isRcmDefectAssessmentPending(result));
+        return Boolean(result && classified && (
+          result.conclusion_status === "effective" ||
+          (result.conclusion_status == null && !result.is_deficiency && !isRcmDefectAssessmentPending(result))
+        ));
       case "risk":
-        return Boolean(result && classified && result.is_deficiency);
+        return Boolean(result && classified && (
+          result.conclusion_status === "deficient" || result.is_deficiency
+        ));
       case "unassessed":
         return Boolean(result && classified && isRcmDefectAssessmentPending(result));
       case "pending":

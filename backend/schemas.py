@@ -53,9 +53,35 @@ class InterviewSemanticSummary(BaseModel):
     facts: list[InterviewFact] = Field(default_factory=list)
 
 
-class RCMRowAnalysis(BaseModel):
+class RCMDiagnosisItem(BaseModel):
+    rcm_id: str = Field(description="Exact RCM control objective identifier")
+    control_objective: str = Field(description="Exact control objective from the RCM")
+    conclusion_status: Literal["effective", "deficient"] | None = Field(
+        default=None,
+        description="Diagnosis status; null means no conclusion was reached",
+    )
+    is_ai_inferred: bool = Field(
+        default=False,
+        description="Whether the conclusion includes AI logical inference",
+    )
+    is_insufficient_evidence: bool = Field(
+        default=False,
+        description="Whether related interview evidence is insufficient to conclude",
+    )
+    source_quote_snippets: list[str] = Field(
+        default_factory=list,
+        description="Verbatim quote snippets from the original transcript",
+    )
+    defects_identified: str | None = Field(
+        default=None,
+        description="Description of the identified control deficiency",
+    )
+
+
+class RCMRowAnalysis(RCMDiagnosisItem):
     objective_no: str = Field(description="Exact objective identifier from the RCM")
     rcm_id: str = Field(default="", description="Control point number from the RCM")
+    control_objective: str = ""
     historical_status: str = Field(default="", description="Status recorded in the historical workpaper")
     updated_status: str = Field(default="", description="Status after incremental update or review")
     change_type: str = Field(default="", description="无变动 / 状态修正 / 新增缺陷")
