@@ -3,16 +3,18 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock3,
+  Download,
   Headphones,
   LoaderCircle,
   Mic2,
   Sparkles,
   UserRound,
 } from "lucide-react";
-import type { RefObject } from "react";
+import { useState, type RefObject } from "react";
 
 import type { AudioSourceUrl, SpeakerMatch, TranscriptSegment } from "../types";
-import { formatTimestamp } from "../workflow";
+import { downloadTranscriptXlsx } from "../transcriptExport";
+import { filterTranscriptSegments, formatTimestamp } from "../workflow";
 
 const speakerOptions: Record<string, string[]> = {
   "Speaker 0": ["审计师-张三", "内部审计主管-王伟", "外部合规顾问-赵芳"],
@@ -60,6 +62,21 @@ export default function StepTwoTranscript({
   const matchesBySpeaker = new Map(speakerMatches.map((match) => [match.speaker_id, match]));
   const activeSource = audioSources.find((source) => source.source_id === activeAudioSourceId)
     ?? audioSources[0];
+  const hasUnassignedSegmentsOnly = segments.length > 0 && segments.every((segment) => !segment.source_id);
+  const visibleSegments = filterTranscriptSegments(
+    segments,
+    hasUnassignedSegmentsOnly && audioSources.length === 1 ? null : activeSource?.source_id ?? null,
+  );
+  const [downloadError, setDownloadError] = useState("");
+
+  const handleDownload = async () => {
+    setDownloadError("");
+    try {
+      await downloadTranscriptXlsx(segments, audioSources, speakerNames);
+    } catch (error) {
+      setDownloadError(error instanceof Error ? `逐字稿 Excel 导出失败：${error.message}` : "逐字稿 Excel 导出失败，请稍后重试。");
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -132,13 +149,28 @@ export default function StepTwoTranscript({
         <div className="flex flex-col justify-between gap-3 border-b border-slate-200 bg-slate-50 px-5 py-4 sm:flex-row sm:items-center sm:px-7">
           <div>
             <h2 className="font-bold text-slate-900">访谈逐字稿</h2>
-            <p className="mt-1 text-xs text-slate-500">共 {segments.length} 条语音片段，来自 {audioSources.length} 段录音 · 点击时间戳定位原始录音</p>
+            <p className="mt-1 text-xs text-slate-500">
+              当前录音共 {visibleSegments.length} 条语音片段 / 全部 {segments.length} 条，来自 {audioSources.length} 段录音 · 点击时间戳定位原始录音
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleDownload()}
+              disabled={!segments.length}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-white px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Download size={14} />下载逐字稿 Excel
+            </button>
             {audioSources.length > 1 && (
               <label className="text-xs text-slate-500">
                 当前录音
-                <select value={activeSource?.source_id ?? ""} onChange={(event) => onSourceChange(event.target.value)} className="ml-2 max-w-52 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700">
+                <select
+                  aria-label="选择访谈录音"
+                  value={activeSource?.source_id ?? ""}
+                  onChange={(event) => onSourceChange(event.target.value)}
+                  className="ml-2 max-w-52 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-700"
+                >
                   {audioSources.map((source) => <option key={source.source_id} value={source.source_id}>{source.file.name}</option>)}
                 </select>
               </label>
@@ -164,16 +196,18 @@ export default function StepTwoTranscript({
             <CheckCircle2 size={15} className="mt-0.5 shrink-0" />{correctionNotice}
           </div>
         )}
-        {segments.length ? (
+        {downloadError && <p role="alert" className="mx-5 mt-4 text-xs text-rose-700 sm:mx-7">{downloadError}</p>}
+        {visibleSegments.length ? (
           <div className="divide-y divide-slate-100">
-            {segments.map((segment, index) => {
+            {visibleSegments.map(({ segment, index }) => {
               const speakerName = speakerNames[segment.speaker_id] || segment.speaker_id;
+              const sourceId = segment.source_id || (audioSources.length === 1 ? audioSources[0].source_id : undefined);
               return (
                 <article key={`${segment.speaker_id}-${segment.start}-${index}`} className="grid gap-3 px-5 py-4 transition-colors hover:bg-slate-50/70 sm:grid-cols-[100px_1fr] sm:gap-5 sm:px-7">
                   <button
                     type="button"
-                    onClick={() => segment.source_id && onSeek(segment.start, segment.source_id)}
-                    disabled={!segment.source_id}
+                    onClick={() => sourceId && onSeek(segment.start, sourceId)}
+                    disabled={!sourceId}
                     title="跳转到访谈录音中的此处"
                     className="flex h-fit items-center gap-1.5 text-left font-mono text-xs font-semibold text-blue-700 hover:text-blue-900 disabled:cursor-default disabled:text-slate-400"
                   >
@@ -202,8 +236,12 @@ export default function StepTwoTranscript({
         ) : (
           <div className="px-5 py-14 text-center">
             <Headphones size={25} className="mx-auto text-slate-300" />
-            <p className="mt-3 text-sm font-semibold text-slate-700">尚无转录内容</p>
-            <p className="mt-1 text-xs text-slate-500">返回第一步上传录音并完成智能转录。</p>
+            <p className="mt-3 text-sm font-semibold text-slate-700">
+              {segments.length ? "所选录音暂无转录内容" : "尚无转录内容"}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              {segments.length ? "请切换右上方录音，查看该录音对应的逐字稿。" : "返回第一步上传录音并完成智能转录。"}
+            </p>
           </div>
         )}
       </section>

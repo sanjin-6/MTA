@@ -4,7 +4,9 @@ import {
   buildTranscript,
   clampPlaybackTime,
   evidenceContext,
+  filterTranscriptSegments,
   filterRcmObjectives,
+  formatClipTimestamp,
   formatTimestamp,
   summarizeRcm,
 } from "./workflow";
@@ -18,6 +20,20 @@ const segments: TranscriptSegment[] = [
 describe("transcript workflow", () => {
   it("formats precise hour, minute, and second timestamps", () => {
     expect(formatTimestamp(3661.9)).toBe("01:01:01");
+  });
+
+  it("formats clip timestamps and filters transcript segments by recording", () => {
+    const transcript: TranscriptSegment[] = [
+      { ...segments[0], source_id: "recording-1" },
+      { ...segments[1], source_id: "recording-2" },
+    ];
+
+    expect(formatClipTimestamp(195)).toBe("03:15");
+    expect(formatClipTimestamp(3661)).toBe("01:01:01");
+    expect(filterTranscriptSegments(transcript, "recording-2")).toEqual([
+      { segment: transcript[1], index: 1 },
+    ]);
+    expect(filterTranscriptSegments(transcript, null)).toHaveLength(2);
   });
 
   describe("RCM overview", () => {

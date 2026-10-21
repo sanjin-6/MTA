@@ -94,6 +94,20 @@ export function formatTimestamp(seconds: number): string {
     .join(":");
 }
 
+export function filterTranscriptSegments(
+  segments: TranscriptSegment[],
+  sourceId: string | null,
+): Array<{ segment: TranscriptSegment; index: number }> {
+  return segments
+    .map((segment, index) => ({ segment, index }))
+    .filter(({ segment }) => !sourceId || segment.source_id === sourceId);
+}
+
+export function formatClipTimestamp(seconds: number): string {
+  const timestamp = formatTimestamp(seconds);
+  return timestamp.startsWith("00:") ? timestamp.slice(3) : timestamp;
+}
+
 export function clampPlaybackTime(seconds: number, start: number, end: number): number {
   return Math.min(end, Math.max(start, seconds));
 }
