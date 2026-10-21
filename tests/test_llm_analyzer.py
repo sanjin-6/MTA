@@ -23,6 +23,11 @@ from backend.schemas import (
 )
 
 
+@pytest.fixture(autouse=True)
+def clear_analysis_cache() -> None:
+    llm_analyzer._clear_analysis_cache()
+
+
 def _result(objective_no: str) -> RCMRowAnalysis:
     return RCMRowAnalysis(
         objective_no=objective_no,
@@ -110,7 +115,7 @@ def test_rejects_evidence_from_an_unknown_recording() -> None:
         ]
     )
 
-    with pytest.raises(LLMAnalysisError, match="unknown recordings: unknown"):
+    with pytest.raises(LLMAnalysisError, match="could not be verified"):
         _validate_analysis(
             analysis,
             objectives,
@@ -144,7 +149,7 @@ def test_rejects_evidence_timestamps_outside_the_source_transcript() -> None:
         ]
     )
 
-    with pytest.raises(LLMAnalysisError, match="timestamps outside the transcript"):
+    with pytest.raises(LLMAnalysisError, match="could not be verified"):
         _validate_analysis(
             analysis,
             objectives,
@@ -171,6 +176,7 @@ def test_binds_evidence_filename_to_its_source_identifier() -> None:
                             source_name="model-invented.wav",
                             start=2,
                             end=4,
+                            quote="每月完成对账",
                         )
                     ]
                 }
@@ -181,10 +187,40 @@ def test_binds_evidence_filename_to_its_source_identifier() -> None:
     validated = _validate_analysis(
         analysis,
         objectives,
-        "[source_id=recording-1; file=actual.wav] [00:00:01-00:00:05]",
+        "[source_id=recording-1; file=actual.wav] "
+        "[00:00:01-00:00:05] A: 每月完成对账",
     )
 
     assert validated.results[0].evidence[0].source_name == "actual.wav"
+
+
+def test_rejects_quote_not_found_in_the_referenced_transcript_interval() -> None:
+    objective = _objective("1")
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每月完成对账",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=4,
+                            quote="模型编造的说法",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    with pytest.raises(LLMAnalysisError, match="could not be verified"):
+        _validate_analysis(
+            analysis,
+            [objective],
+            "[source_id=recording-1; file=interview.wav] "
+            "[00:00:01-00:00:05] A: 每月完成对账",
+        )
 
 
 def test_rejects_classified_findings_without_playable_evidence() -> None:
@@ -342,6 +378,38 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert "任何非空控制活动" in captured["messages"][1]["content"]
 
 
+def test_cached_analysis_skips_repeat_model_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    calls = 0
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return _FakeCompletionStream(
+            RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+    objective = _objective("1")
+
+    first = analyze_rcm([objective], "相同访谈内容")
+    second = analyze_rcm([objective], "相同访谈内容")
+
+    assert first == second
+    assert calls == 1
+
+
 def test_retries_once_when_classified_findings_have_no_playable_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -476,8 +544,12 @@ def test_clears_unsupported_findings_after_evidence_repair(
     assert result.change_type == ""
     assert result.reference == ""
     assert result.evidence == []
+    assert result.validation_warning == (
+        "该目标因缺乏有效录音证据，本轮未形成可用结论"
+    )
     assert len(warnings) == 1
-    assert warnings[0].endswith("缺少可播放证据的归类结论已清空：1")
+    assert "该目标因缺乏有效录音证据，本轮未形成可用结论" in warnings[0]
+    assert warnings[0].endswith("1")
 
 
 def test_history_only_analysis_does_not_create_classification_without_recording(
@@ -741,6 +813,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
                                 source_name="a.wav",
                                 start=0,
                                 end=1,
+                                quote="第一段访谈证据",
                             )
                         ],
                     }
@@ -763,6 +836,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
                                 source_name="b.wav",
                                 start=2,
                                 end=3,
+                                quote="第二段访谈证据",
                             )
                         ],
                     }
@@ -801,8 +875,20 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
     assert analysis.results[0].is_deficiency is True
     assert analysis.results[0].deficiency == "审批未完整执行"
     assert analysis.results[0].evidence == [
-        EvidenceReference(source_id="s1", source_name="a.wav", start=0, end=1),
-        EvidenceReference(source_id="s2", source_name="b.wav", start=2, end=3),
+        EvidenceReference(
+            source_id="s1",
+            source_name="a.wav",
+            start=0,
+            end=1,
+            quote="第一段访谈证据",
+        ),
+        EvidenceReference(
+            source_id="s2",
+            source_name="b.wav",
+            start=2,
+            end=3,
+            quote="第二段访谈证据",
+        ),
     ]
 
 

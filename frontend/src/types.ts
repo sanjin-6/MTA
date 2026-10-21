@@ -54,6 +54,7 @@ export interface RCMRowAnalysis {
   is_deficiency: boolean;
   reference: string;
   evidence: EvidenceReference[];
+  validation_warning?: string;
 }
 
 export interface EvidenceReference {
@@ -88,6 +89,7 @@ export interface RCMAnalysisJob {
   stage: string;
   message: string;
   analysis?: RCMRootAnalysis | null;
+  batch_results?: RCMRowAnalysis[];
   warnings?: string[];
   error?: string | null;
 }

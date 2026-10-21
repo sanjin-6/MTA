@@ -1,9 +1,11 @@
 import json
+import hashlib
 import logging
 import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,6 +21,12 @@ _SOURCE_TIMESTAMP_PATTERN = re.compile(
     r"\[(\d{2}):(\d{2}):(\d{2})-(\d{2}):(\d{2}):(\d{2})\]"
 )
 _SOURCE_NAME_PATTERN = re.compile(r"\[source_id=([^;\]]+); file=([^\]]*)\]")
+_TRANSCRIPT_EVIDENCE_PATTERN = re.compile(
+    r"^\[source_id=(?P<source_id>[^;\]]+);[^\]]*\]\s*"
+    r"\[(?P<start>\d{2}):(?P<start_minute>\d{2}):(?P<start_second>\d{2})-"
+    r"(?P<end>\d{2}):(?P<end_minute>\d{2}):(?P<end_second>\d{2})\]\s*"
+    r"(?P<speaker>[^:\r\n]+):\s*(?P<text>.*)$"
+)
 _TRANSCRIPT_LINE_PATTERN = re.compile(
     r"^(?P<prefix>(?:\[source_id=[^\]\r\n]+\]\s*)?"
     r"\[\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\]\s*[^:\r\n]+:\s*)"
@@ -31,8 +39,15 @@ TRANSCRIPT_CHUNK_MAX_CHARS = 3000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
 OBJECTIVES_PER_ANALYSIS_REQUEST = 2
 RCM_ANALYSIS_CONCURRENCY = 4
+RCM_ANALYSIS_CACHE_SIZE = 2048
+_LLM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(RCM_ANALYSIS_CONCURRENCY)
+_ANALYSIS_CACHE: OrderedDict[str, RCMRowAnalysis] = OrderedDict()
+_ANALYSIS_CACHE_LOCK = threading.Lock()
 _MISSING_PLAYABLE_EVIDENCE_ERROR = (
     "The model returned classified findings without playable evidence: "
+)
+_INVALID_PLAYABLE_EVIDENCE_ERROR = (
+    "The model returned evidence that could not be verified against the transcript: "
 )
 
 
@@ -42,6 +57,14 @@ class LLMConfigurationError(RuntimeError):
 
 class LLMAnalysisError(RuntimeError):
     pass
+
+
+class _EvidenceValidationError(LLMAnalysisError):
+    def __init__(self, prefix: str, problems: dict[str, list[str]]) -> None:
+        self.prefix = prefix
+        self.problems = problems
+        identifiers = ", ".join(sorted(problems))
+        super().__init__(prefix + identifiers)
 
 
 def _request_error_message(provider: str, status_code: int) -> str:
@@ -129,79 +152,151 @@ def _validate_analysis(
         if transcript
         else set()
     )
-    all_evidence = [
-        evidence
-        for result in analysis.results
-        for evidence in result.evidence
-    ]
-    if all_evidence and not source_ids:
-        raise LLMAnalysisError(
-            "The model returned recording evidence without a source transcript."
+    source_names = {
+        source_id: source_name
+        for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript or "")
+    }
+    source_bounds: dict[str, tuple[float, float]] = {}
+    transcript_lines: dict[str, list[tuple[float, float, str]]] = {}
+    for match in _SOURCE_TIMESTAMP_PATTERN.finditer(transcript or ""):
+        source_id, *times = match.groups()
+        start = _timestamp_seconds(*times[:3])
+        end = _timestamp_seconds(*times[3:])
+        current = source_bounds.get(source_id)
+        source_bounds[source_id] = (
+            min(start, current[0]) if current else start,
+            max(end, current[1]) if current else end,
         )
-    missing_evidence = _missing_playable_evidence_objectives(analysis)
-    if missing_evidence:
-        raise LLMAnalysisError(
-            _MISSING_PLAYABLE_EVIDENCE_ERROR + ", ".join(missing_evidence)
+    for line in (transcript or "").splitlines():
+        match = _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
+        if match:
+            values = match.groupdict()
+            start = _timestamp_seconds(
+                values["start"], values["start_minute"], values["start_second"]
+            )
+            end = _timestamp_seconds(
+                values["end"], values["end_minute"], values["end_second"]
+            )
+            transcript_lines.setdefault(values["source_id"], []).append(
+                (start, end, values["text"])
+            )
+
+    evidence_problems: dict[str, list[str]] = {}
+    for result in analysis.results:
+        if _has_classified_findings_without_evidence(result):
+            evidence_problems.setdefault(result.objective_no, []).append(
+                "classified findings have no evidence"
+            )
+        for evidence in result.evidence:
+            if not transcript or evidence.source_id not in source_ids:
+                evidence_problems.setdefault(result.objective_no, []).append(
+                    "evidence source is absent from the transcript"
+                )
+                continue
+            matching_lines = [
+                text
+                for start, end, text in transcript_lines.get(evidence.source_id, [])
+                if start <= evidence.end and end >= evidence.start
+            ]
+            if (
+                evidence.source_id not in source_names
+                or evidence.source_id not in source_bounds
+                or evidence.start < source_bounds[evidence.source_id][0] - 1
+                or evidence.end > source_bounds[evidence.source_id][1] + 1
+                or not matching_lines
+            ):
+                evidence_problems.setdefault(result.objective_no, []).append(
+                    "evidence timestamps are outside the transcript"
+                )
+                continue
+            normalized_quote = _normalize_evidence_text(evidence.quote)
+            if not normalized_quote or not any(
+                normalized_quote in _normalize_evidence_text(text)
+                for text in matching_lines
+            ):
+                evidence_problems.setdefault(result.objective_no, []).append(
+                    "quoted text does not match the transcript"
+                )
+    if evidence_problems:
+        has_missing = any(
+            "classified findings have no evidence" in messages
+            for messages in evidence_problems.values()
         )
-    if transcript is not None:
-        if source_ids:
-            source_names = {
-                source_id: source_name
-                for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript)
-            }
-            source_bounds: dict[str, tuple[float, float]] = {}
-            source_intervals: dict[str, list[tuple[float, float]]] = {}
-            for match in _SOURCE_TIMESTAMP_PATTERN.finditer(transcript):
-                source_id, *times = match.groups()
-                start = _timestamp_seconds(*times[:3])
-                end = _timestamp_seconds(*times[3:])
-                current = source_bounds.get(source_id)
-                source_bounds[source_id] = (
-                    min(start, current[0]) if current else start,
-                    max(end, current[1]) if current else end,
-                )
-                source_intervals.setdefault(source_id, []).append((start, end))
-            unknown_sources = sorted(
-                {
-                    evidence.source_id
-                    for result in analysis.results
-                    for evidence in result.evidence
-                    if evidence.source_id not in source_ids
-                }
+        raise _EvidenceValidationError(
+            (
+                _MISSING_PLAYABLE_EVIDENCE_ERROR
+                if has_missing
+                else _INVALID_PLAYABLE_EVIDENCE_ERROR
+            ),
+            evidence_problems,
+        )
+    for result in analysis.results:
+        for evidence in result.evidence:
+            evidence.source_name = source_names.get(
+                evidence.source_id, evidence.source_name
             )
-            if unknown_sources:
-                raise LLMAnalysisError(
-                    "The model returned evidence for unknown recordings: "
-                    + ", ".join(unknown_sources)
-                )
-            invalid_ranges = sorted(
-                {
-                    evidence.source_id
-                    for result in analysis.results
-                    for evidence in result.evidence
-                    if evidence.source_id not in source_bounds
-                    or evidence.start < source_bounds[evidence.source_id][0] - 1
-                    or evidence.end > source_bounds[evidence.source_id][1] + 1
-                    or not any(
-                        segment_start <= evidence.end
-                        and segment_end >= evidence.start
-                        for segment_start, segment_end in source_intervals.get(
-                            evidence.source_id, []
-                        )
-                    )
-                }
-            )
-            if invalid_ranges:
-                raise LLMAnalysisError(
-                    "The model returned evidence timestamps outside the transcript: "
-                    + ", ".join(invalid_ranges)
-                )
-            for result in analysis.results:
-                for evidence in result.evidence:
-                    evidence.source_name = source_names.get(
-                        evidence.source_id, evidence.source_name
-                    )
     return analysis
+
+
+def validate_analysis_evidence(
+    analysis: RCMRootAnalysis,
+    transcript: str,
+) -> RCMRootAnalysis:
+    objectives = [
+        RCMObjective(
+            objective_no=result.objective_no,
+            control_objective="",
+            key_procedure="",
+            worksheet_row=index,
+        )
+        for index, result in enumerate(analysis.results, start=1)
+    ]
+    return _validate_analysis(analysis, objectives, transcript)
+
+
+def _normalize_evidence_text(value: str) -> str:
+    return re.sub(r"\s+", "", value).casefold()
+
+
+def _analysis_fingerprint(
+    objective: RCMObjective,
+    transcript: str,
+    historical_rcm: str | None,
+) -> str:
+    components = (
+        transcript,
+        objective.objective_no,
+        objective.control_objective,
+        objective.key_procedure,
+        historical_rcm or "",
+        "evidence-validated-v2",
+    )
+    return hashlib.md5(
+        "\0".join(components).encode("utf-8"),
+        usedforsecurity=False,
+    ).hexdigest()
+
+
+def _cached_analysis(fingerprint: str) -> RCMRowAnalysis | None:
+    with _ANALYSIS_CACHE_LOCK:
+        result = _ANALYSIS_CACHE.get(fingerprint)
+        if result is not None:
+            _ANALYSIS_CACHE.move_to_end(fingerprint)
+            return result.model_copy(deep=True)
+    return None
+
+
+def _cache_analysis(fingerprint: str, result: RCMRowAnalysis) -> None:
+    with _ANALYSIS_CACHE_LOCK:
+        _ANALYSIS_CACHE[fingerprint] = result.model_copy(deep=True)
+        _ANALYSIS_CACHE.move_to_end(fingerprint)
+        while len(_ANALYSIS_CACHE) > RCM_ANALYSIS_CACHE_SIZE:
+            _ANALYSIS_CACHE.popitem(last=False)
+
+
+def _clear_analysis_cache() -> None:
+    with _ANALYSIS_CACHE_LOCK:
+        _ANALYSIS_CACHE.clear()
 
 
 def _missing_playable_evidence_objectives(
@@ -225,17 +320,22 @@ def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
         or result.updated_status
         or result.change_type
         or result.reference
+        or result.updated_status
+        or result.change_type
+        or result.is_deficiency
     ) and not result.evidence
 
 
 def _clear_unplayable_findings(
     analysis: RCMRootAnalysis,
     *,
+    invalid_objectives: set[str],
     preserve_historical_status: bool,
+    warning_prefix: str = "该目标因缺乏有效录音证据，本轮未形成可用结论",
 ) -> RCMRootAnalysis:
     cleaned_results = []
     for result in analysis.results:
-        if not _has_classified_findings_without_evidence(result):
+        if result.objective_no not in invalid_objectives:
             cleaned_results.append(result)
             continue
         updates = {
@@ -255,6 +355,7 @@ def _clear_unplayable_findings(
                 }
             )
         updates.update({"updated_status": "", "change_type": ""})
+        updates["validation_warning"] = warning_prefix
         cleaned_results.append(result.model_copy(update=updates))
     return RCMRootAnalysis(results=cleaned_results)
 
@@ -330,7 +431,7 @@ _OUTPUT_JSON_EXAMPLE = (
     '"deficiency":"string","is_deficiency":false,"reference":"string",'
     '"evidence":[{"source_id":"source id from transcript",'
     '"source_name":"file name from transcript","speaker":"说话人","quote":"原话",'
-    '"start":0.0,"end":5.0}]}]}'
+    '"start":0.0,"end":5.0}],"validation_warning":""}]}'
 )
 
 
@@ -364,7 +465,9 @@ def _build_analysis_prompt(
         "或说明，格式如下："
         f"{_OUTPUT_JSON_EXAMPLE}. "
         "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围，speaker 为说话人、"
-        "quote 为该说话人的原话。所有文字字段均必须存在且为字串；没有适用内容时使用空字串，"
+        "quote 必须是该说话人在对应时间范围内的逐字稿原文，不可改写或编造。"
+        "validation_warning 是后端专用字段，模型必须留空。所有文字字段均必须存在且为字串；"
+        "没有适用内容时使用空字串，"
         "不要填写「未提及」或自行添加解释；is_deficiency 必须为 JSON 布林值。字段分别对应 RCM "
         "表格的 Current Control Activities、Frequency of control activities、Walkthrough "
         "document、Control gap、Deficiency 与 Reference；Control objective 由原始 RCM 保留，"
@@ -402,10 +505,44 @@ def _analyze_rcm_batch(
     progress_callback: Callable[[int, str], None] | None = None,
     warning_callback: Callable[[str], None] | None = None,
 ) -> RCMRootAnalysis:
-    provider, api_key, base_url, model = _client_settings()
     if progress_callback:
         progress_callback(10, "正在整理 RCM 控制目标与访谈证据")
 
+    original_objectives = objectives
+    cache_entries = {}
+    for objective in objectives:
+        fingerprint = _analysis_fingerprint(objective, transcript, historical_rcm)
+        cache_entries[objective.objective_no] = (
+            fingerprint,
+            _cached_analysis(fingerprint),
+        )
+    cached_rows = {
+        identifier: result
+        for identifier, (_, result) in cache_entries.items()
+        if result is not None
+    }
+    uncached_objectives = [
+        objective
+        for objective in objectives
+        if objective.objective_no not in cached_rows
+    ]
+    if not uncached_objectives:
+        if warning_callback:
+            for result in cached_rows.values():
+                if result.validation_warning:
+                    warning_callback(result.validation_warning)
+        return _validate_analysis(
+            RCMRootAnalysis(
+                results=[
+                    cached_rows[objective.objective_no]
+                    for objective in original_objectives
+                ]
+            ),
+            original_objectives,
+            transcript,
+        )
+    objectives = uncached_objectives
+    provider, api_key, base_url, model = _client_settings()
     prompt = _build_analysis_prompt(objectives, transcript, historical_rcm)
 
     try:
@@ -464,6 +601,12 @@ def _analyze_rcm_batch(
                 progress_callback(85, "模型已返回结果，正在校验证据来源")
             return response.choices[0].message.parsed
 
+        unthrottled_request_analysis = request_analysis
+
+        def request_analysis() -> RCMRootAnalysis | None:
+            with _LLM_REQUEST_SEMAPHORE:
+                return unthrottled_request_analysis()
+
         for attempt in range(LLM_CONNECTION_RETRY_ATTEMPTS + 1):
             try:
                 analysis = request_analysis()
@@ -486,8 +629,11 @@ def _analyze_rcm_batch(
         if analysis is not None:
             try:
                 _validate_analysis(analysis, objectives, transcript)
-            except LLMAnalysisError as exc:
-                if not str(exc).startswith(_MISSING_PLAYABLE_EVIDENCE_ERROR):
+            except _EvidenceValidationError as exc:
+                if exc.prefix not in {
+                    _MISSING_PLAYABLE_EVIDENCE_ERROR,
+                    _INVALID_PLAYABLE_EVIDENCE_ERROR,
+                }:
                     raise
                 if progress_callback:
                     progress_callback(85, "证据校验未通过，模型正在纠正分析结果")
@@ -510,19 +656,22 @@ def _analyze_rcm_batch(
                 )
                 analysis = request_analysis()
                 if analysis is not None:
-                    missing_evidence = _missing_playable_evidence_objectives(analysis)
-                    if missing_evidence:
+                    try:
+                        _validate_analysis(analysis, objectives, transcript)
+                    except _EvidenceValidationError as retry_error:
+                        invalid_objectives = set(retry_error.problems)
                         logger.warning(
                             "Clearing unsupported RCM findings after evidence repair: %s",
-                            ", ".join(missing_evidence),
+                            ", ".join(sorted(invalid_objectives)),
                         )
                         if warning_callback:
                             warning_callback(
-                                "缺少可播放证据的归类结论已清空："
-                                + "、".join(missing_evidence)
+                                "该目标因缺乏有效录音证据，本轮未形成可用结论："
+                                + "、".join(sorted(invalid_objectives))
                             )
                         analysis = _clear_unplayable_findings(
                             analysis,
+                            invalid_objectives=invalid_objectives,
                             preserve_historical_status=bool(historical_rcm),
                         )
     except APITimeoutError as exc:
@@ -571,7 +720,27 @@ def _analyze_rcm_batch(
 
     if analysis is None:
         raise LLMAnalysisError(f"The {provider} model did not return a structured RCM analysis.")
-    return _validate_analysis(analysis, objectives, transcript)
+    validated = _validate_analysis(analysis, objectives, transcript)
+    for objective, result in zip(objectives, validated.results, strict=True):
+        fingerprint, _ = cache_entries[objective.objective_no]
+        _cache_analysis(fingerprint, result)
+    combined_rows = {
+        **cached_rows,
+        **{
+            result.objective_no: result
+            for result in validated.results
+        },
+    }
+    return _validate_analysis(
+        RCMRootAnalysis(
+            results=[
+                combined_rows[objective.objective_no]
+                for objective in original_objectives
+            ]
+        ),
+        original_objectives,
+        transcript,
+    )
 
 
 def _split_transcript(transcript: str) -> list[str]:
@@ -674,6 +843,9 @@ def _merge_analysis_rows(
             ignore_none=True,
         ),
         evidence=list(evidence_by_key.values()),
+        validation_warning=_merge_text(
+            [row.validation_warning for row in partial_rows]
+        ),
     )
 
 
@@ -725,6 +897,7 @@ def _run_analysis_requests_concurrently(
     progress_callback: Callable[[int, str], None] | None,
     historical_rcm: str | None = None,
     warning_callback: Callable[[str], None] | None = None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None = None,
 ) -> None:
     total_requests = len(requests)
     transcript_chunk_count = len(transcript_chunks)
@@ -805,6 +978,25 @@ def _run_analysis_requests_concurrently(
                 f"已完成 {completed_count}/{total_requests} 个分析任务",
             )
             collected.append((transcript_index, objective_index, partial_analysis))
+            if batch_callback:
+                changed_objectives = {
+                    result.objective_no
+                    for result in partial_analysis.results
+                }
+                snapshot = []
+                for objective in objective_batches[objective_index]:
+                    if objective.objective_no not in changed_objectives:
+                        continue
+                    matching_rows = [
+                        result
+                        for _, _, batch in sorted(
+                            collected, key=lambda item: (item[0], item[1])
+                        )
+                        for result in batch.results
+                        if result.objective_no == objective.objective_no
+                    ]
+                    snapshot.append(_merge_analysis_rows(objective, matching_rows))
+                batch_callback(snapshot)
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
@@ -822,6 +1014,7 @@ def analyze_rcm(
     progress_callback: Callable[[int, str], None] | None = None,
     historical_rcm: str | None = None,
     warning_callback: Callable[[str], None] | None = None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None = None,
 ) -> RCMRootAnalysis:
     if not objectives:
         _client_settings()
@@ -863,6 +1056,8 @@ def analyze_rcm(
         )
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
+        if batch_callback:
+            batch_callback(partial_analysis.results)
     else:
         _run_analysis_requests_concurrently(
             requests,
@@ -872,6 +1067,7 @@ def analyze_rcm(
             progress_callback,
             historical_rcm,
             warning_callback,
+            batch_callback,
         )
 
     merged = RCMRootAnalysis(

@@ -172,6 +172,31 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
     row_by_identifier = {objective.objective_no: objective.worksheet_row for objective in objectives}
     if len(analysis.results) != len({result.objective_no for result in analysis.results}):
         raise ValueError("Analysis contains duplicate control objective identifiers.")
+    for result in analysis.results:
+        classified = bool(
+            result.current_control_activities
+            or result.control_frequency
+            or result.walkthrough_document
+            or result.control_gap
+            or result.deficiency
+            or result.reference
+            or result.updated_status
+            or result.change_type
+            or result.is_deficiency
+        )
+        if result.validation_warning and classified:
+            raise ValueError(
+                f"Control objective {result.objective_no} has a validation warning "
+                "and cannot be exported as a finding."
+            )
+        if classified and (
+            not result.evidence
+            or any(not evidence.quote.strip() for evidence in result.evidence)
+        ):
+            raise ValueError(
+                f"Control objective {result.objective_no} has no quoted recording "
+                "evidence and cannot be exported as a finding."
+            )
     result_by_identifier = {result.objective_no: result for result in analysis.results}
 
     unknown_identifiers = set(result_by_identifier) - set(row_by_identifier)

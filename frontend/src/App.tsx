@@ -320,7 +320,15 @@ export default function App() {
     setExportNotice("");
     try {
       setAnalysis(
-        await analyzeRCMWithProgress(rcmFile, transcript, setAnalysisJob, historicalRcmFile),
+        await analyzeRCMWithProgress(
+          rcmFile,
+          transcript,
+          (update) => {
+            setAnalysisJob(update);
+            if (update.analysis) setAnalysis(update.analysis);
+          },
+          historicalRcmFile,
+        ),
       );
     } catch (caught) {
       setError(errorMessage(caught));
@@ -374,7 +382,11 @@ export default function App() {
         downloadDemoWorkpaper();
         setExportNotice("演示 HTML 底稿已下载。该文件标注为示例，不含真实审计数据。");
       } else if (rcmFile) {
-        await exportWorkpaper(rcmFile, analysis);
+        await exportWorkpaper(
+          rcmFile,
+          analysis,
+          buildTranscript(segments, speakerNames, true),
+        );
         setExportNotice("Excel 表格已导出。请确认文件保存在浏览器下载目录。");
       } else {
         setError("请先上传并读取 RCM 工作簿后再导出。");

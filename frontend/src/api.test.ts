@@ -85,6 +85,43 @@ describe("API connection errors", () => {
     expect(updates.at(-1)?.status).toBe("completed");
   });
 
+  it("publishes partial batch results before the RCM job completes", async () => {
+    vi.stubGlobal("EventSource", MockEventSource);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => job("queued"),
+    }));
+    const updates: RCMAnalysisJob[] = [];
+    const result = analyzeRCMWithProgress(
+      new File(["workbook"], "controls.xlsx"),
+      "访谈逐字稿",
+      (update) => updates.push(update),
+    );
+    await vi.waitFor(() => expect(MockEventSource.instance).toBeDefined());
+    MockEventSource.instance!.emit("progress", job("running", {
+      batch_results: [{
+        objective_no: "1",
+        rcm_id: "1",
+        historical_status: "",
+        updated_status: "",
+        change_type: "",
+        current_control_activities: "访谈中的控制活动",
+        control_frequency: "",
+        walkthrough_document: "",
+        control_gap: "",
+        deficiency: "",
+        is_deficiency: false,
+        reference: "",
+        evidence: [],
+      }],
+    }));
+
+    await vi.waitFor(() => expect(updates[0]?.analysis?.results[0]?.objective_no).toBe("1"));
+    MockEventSource.instance!.emit("progress", job("completed"));
+
+    await expect(result).resolves.toEqual(analysis);
+  });
+
   it("falls back to status polling when the RCM SSE connection drops", async () => {
     vi.stubGlobal("EventSource", MockEventSource);
     const fetchMock = vi.fn()

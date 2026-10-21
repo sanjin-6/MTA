@@ -24,6 +24,7 @@ from backend.llm_analyzer import (
     LLMAnalysisError,
     LLMConfigurationError,
     analyze_rcm,
+    validate_analysis_evidence,
 )
 from backend.rcm_workbook import export_workpaper, read_rcm_objectives
 from backend.rcm_history import parse_historical_rcm, read_rcm_objectives_from_csv
@@ -33,6 +34,7 @@ from backend.schemas import (
     RCMAnalysisJobResponse,
     RCMObjective,
     RCMRootAnalysis,
+    RCMRowAnalysis,
     TranscriptCorrectionRequest,
     TranscriptCorrectionResponse,
     TranscriptResponse,
@@ -93,6 +95,13 @@ def _publish_rcm_analysis_event(job_id: str, response: RCMAnalysisJobResponse) -
     job = _rcm_analysis_jobs.get(job_id)
     if job is None or job.response.status in {"completed", "failed"}:
         return
+    if response.analysis is None and job.response.analysis is not None:
+        response = response.model_copy(
+            update={
+                "analysis": job.response.analysis,
+                "batch_results": response.batch_results or job.response.batch_results,
+            }
+        )
     job.response = response
     job.events.append(response.model_dump(mode="json"))
 
@@ -117,6 +126,7 @@ async def _run_rcm_analysis_job(
     )
     event_loop = asyncio.get_running_loop()
     analysis_warnings: list[str] = []
+    partial_results: dict[str, RCMRowAnalysis] = {}
     warnings_lock = threading.Lock()
 
     def report_warning(message: str) -> None:
@@ -147,6 +157,33 @@ async def _run_rcm_analysis_job(
             ),
         )
 
+    def report_batch(results: list[RCMRowAnalysis]) -> None:
+        with warnings_lock:
+            partial_results.update(
+                {result.objective_no: result for result in results}
+            )
+            snapshot = [
+                result.model_copy(deep=True)
+                for result in partial_results.values()
+            ]
+
+        def publish() -> None:
+            current = _rcm_analysis_jobs[job_id].response
+            _publish_rcm_analysis_event(
+                job_id,
+                current.model_copy(
+                    update={
+                        "batch_results": [
+                            result.model_copy(deep=True) for result in results
+                        ],
+                        "analysis": RCMRootAnalysis(results=snapshot),
+                        "message": f"已收到 {len(snapshot)} 项控制目标的阶段性分析结果",
+                    }
+                ),
+            )
+
+        event_loop.call_soon_threadsafe(publish)
+
     try:
         analysis = await run_in_threadpool(
             analyze_rcm,
@@ -155,6 +192,7 @@ async def _run_rcm_analysis_job(
             report_progress,
             historical_rcm,
             report_warning,
+            report_batch,
         )
         _publish_rcm_analysis_event(
             job_id,
@@ -667,13 +705,17 @@ async def rcm_analysis_job_events(job_id: str) -> StreamingResponse:
 async def export(
     file: Annotated[UploadFile, File()],
     analysis: Annotated[str, Form(min_length=1)],
+    transcript: Annotated[str, Form()] = "",
 ) -> StreamingResponse:
     content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
     try:
         parsed_analysis = RCMRootAnalysis.model_validate(json.loads(analysis))
+        validate_analysis_evidence(parsed_analysis, transcript)
         workbook = export_workpaper(content, parsed_analysis)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise HTTPException(status_code=422, detail=f"Invalid analysis payload: {exc}") from exc
+    except LLMAnalysisError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (ValueError, InvalidFileException) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 

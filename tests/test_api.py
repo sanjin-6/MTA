@@ -10,6 +10,7 @@ from backend import main
 from backend.main import app
 from backend.llm_analyzer import LLMAnalysisError
 from backend.schemas import (
+    EvidenceReference,
     RCMRootAnalysis,
     RCMRowAnalysis,
     TranscriptCorrectionResponse,
@@ -38,6 +39,56 @@ def test_health_endpoint() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_export_revalidates_evidence_quote_against_transcript() -> None:
+    analysis = RCMRootAnalysis(
+        results=[
+            RCMRowAnalysis(
+                objective_no="1",
+                current_control_activities="已完成审批",
+                control_frequency="",
+                walkthrough_document="",
+                control_gap="",
+                deficiency="",
+                is_deficiency=False,
+                reference="",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        start=1,
+                        end=4,
+                        quote="模型编造的内容",
+                    )
+                ],
+            )
+        ]
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/export",
+            files={
+                "file": (
+                    "controls.xlsx",
+                    _workbook_bytes(),
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+            data={
+                "analysis": analysis.model_dump_json(),
+                "transcript": transcript,
+            },
+        )
+    )
+
+    assert response.status_code == 422
+    assert "could not be verified" in response.json()["detail"]
 
 
 def test_voiceprint_registration_listing_and_deletion(
@@ -132,12 +183,9 @@ def test_transcription_job_publishes_sse_progress_and_result(
         for line in events.text.splitlines()
         if line.startswith("data: ")
     ]
-    assert [payload["status"] for payload in payloads] == [
-        "queued",
-        "running",
-        "running",
-        "completed",
-    ]
+    assert payloads[0]["status"] == "queued"
+    assert payloads[-1]["status"] == "completed"
+    assert all(payload["status"] == "running" for payload in payloads[1:-1])
     assert any(payload["progress"] == 55 for payload in payloads)
     main._transcription_jobs.clear()
 
@@ -188,6 +236,7 @@ def test_rcm_analysis_job_publishes_sse_progress_and_result(
         progress_callback=None,
         historical_rcm=None,
         warning_callback=None,
+        batch_callback=None,
     ):
         assert transcript == "访谈逐字稿"
         assert historical_rcm is None
@@ -195,6 +244,18 @@ def test_rcm_analysis_job_publishes_sse_progress_and_result(
         progress_callback(35, "模型正在分析")
         assert warning_callback is not None
         warning_callback("测试警告：目标 1 缺少可播放证据")
+        result = RCMRowAnalysis(
+            objective_no=objectives[0].objective_no,
+            current_control_activities="",
+            control_frequency="",
+            walkthrough_document="",
+            control_gap="",
+            deficiency="",
+            is_deficiency=False,
+            reference="",
+        )
+        assert batch_callback is not None
+        batch_callback([result])
         return RCMRootAnalysis(results=[
             RCMRowAnalysis(
                 objective_no=objectives[0].objective_no,
@@ -234,19 +295,18 @@ def test_rcm_analysis_job_publishes_sse_progress_and_result(
     assert status.json()["status"] == "completed"
     assert status.json()["analysis"]["results"][0]["objective_no"] == "1"
     assert status.json()["warnings"] == ["测试警告：目标 1 缺少可播放证据"]
+    assert status.json()["analysis"]["results"][0]["objective_no"] == "1"
     payloads = [
         json.loads(line.removeprefix("data: "))
         for line in events.text.splitlines()
         if line.startswith("data: ")
     ]
-    assert [payload["status"] for payload in payloads] == [
-        "queued",
-        "running",
-        "running",
-        "completed",
-    ]
+    assert payloads[0]["status"] == "queued"
+    assert payloads[-1]["status"] == "completed"
+    assert all(payload["status"] == "running" for payload in payloads[1:-1])
     assert any(payload["progress"] == 35 for payload in payloads)
     assert any(payload["stage"] == "model" for payload in payloads)
+    assert any(payload.get("batch_results") for payload in payloads)
     main._rcm_analysis_jobs.clear()
 
 
@@ -295,6 +355,7 @@ def test_rcm_analysis_job_accepts_historical_workpaper_without_transcript(
         progress_callback=None,
         historical_rcm=None,
         warning_callback=None,
+        batch_callback=None,
     ):
         captured["transcript"] = transcript
         captured["historical_rcm"] = historical_rcm
@@ -360,6 +421,7 @@ def test_rcm_analysis_job_accepts_historical_csv_with_transcript(
         progress_callback=None,
         historical_rcm=None,
         warning_callback=None,
+        batch_callback=None,
     ):
         captured["transcript"] = transcript
         captured["historical_rcm"] = historical_rcm

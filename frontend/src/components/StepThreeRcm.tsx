@@ -12,7 +12,12 @@ import {
   Sparkles,
 } from "lucide-react";
 
-import type { RCMAnalysisJob, RCMObjective, RCMRootAnalysis } from "../types";
+import type {
+  RCMAnalysisJob,
+  RCMObjective,
+  RCMRootAnalysis,
+  RCMRowAnalysis,
+} from "../types";
 
 export default function StepThreeRcm({
   rcmFile,
@@ -50,7 +55,19 @@ export default function StepThreeRcm({
   onNext: () => void;
 }) {
   const results = analysis?.results ?? [];
-  const defects = results.filter((result) => result.is_deficiency).length;
+  const hasClassification = (result: RCMRowAnalysis) => Boolean(
+    result.current_control_activities ||
+    result.control_frequency ||
+    result.walkthrough_document ||
+    result.control_gap ||
+    result.deficiency ||
+    result.reference ||
+    result.updated_status ||
+    result.change_type ||
+    result.is_deficiency,
+  );
+  const classifiedResults = results.filter(hasClassification);
+  const defects = classifiedResults.filter((result) => result.is_deficiency).length;
 
   return (
     <div className="space-y-6">
@@ -187,7 +204,7 @@ export default function StepThreeRcm({
             <p className="text-xs font-bold uppercase tracking-wide text-blue-700">ANALYSIS STATUS</p>
             <h2 className="mt-1 font-bold text-slate-900">诊断概览</h2>
           </div>
-          <span className="text-xs text-slate-500">{objectives.length} 项控制目标 · {results.length} 项已归类</span>
+          <span className="text-xs text-slate-500">{objectives.length} 项控制目标 · {classifiedResults.length} 项已归类</span>
         </div>
         {objectives.length ? (
           <div className="mt-4 overflow-x-auto">
@@ -200,9 +217,13 @@ export default function StepThreeRcm({
                     <tr key={objective.objective_no} className="border-t border-slate-200">
                       <td className="px-3 py-2 font-semibold text-blue-800">{objective.objective_no}</td>
                       <td className="px-3 py-2 text-slate-700">{objective.control_objective}</td>
-                      <td className="px-3 py-2">{result ? "已归类" : analysis ? "未生成结果" : "待诊断"}</td>
+                      <td className={`px-3 py-2 ${result?.validation_warning ? "font-semibold text-rose-700" : ""}`}>
+                        {result?.validation_warning ? "证据校验未通过" : result && hasClassification(result) ? "已归类" : analysis ? "无证据，未归类" : "待诊断"}
+                      </td>
                       <td className="px-3 py-2">
-                        {result
+                        {result?.validation_warning
+                          ? <span className="text-xs font-semibold text-rose-700">{result.validation_warning}</span>
+                          : result && hasClassification(result)
                           ? <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${result.is_deficiency ? "text-rose-700" : "text-emerald-700"}`}>{result.is_deficiency ? <AlertTriangle size={13} /> : <CheckCircle2 size={13} />}{result.is_deficiency ? "识别到缺陷" : "未识别到明确缺陷"}</span>
                           : <Circle size={14} className="text-slate-300" />}
                       </td>
@@ -221,7 +242,7 @@ export default function StepThreeRcm({
         )}
         {analysis && (
           <div className="mt-4 flex flex-wrap gap-5 border-t border-slate-100 pt-4 text-sm">
-            <span>已归类 <strong className="text-slate-900">{results.length}</strong> 项</span>
+            <span>已归类 <strong className="text-slate-900">{classifiedResults.length}</strong> 项</span>
             <span>识别到缺陷 <strong className="text-rose-700">{defects}</strong> 项</span>
             <span className="text-slate-500">AI 结果为分析建议，可在溯源页编辑或删除，无需逐项确认。</span>
           </div>

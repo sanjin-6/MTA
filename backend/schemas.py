@@ -58,6 +58,10 @@ class RCMRowAnalysis(BaseModel):
     is_deficiency: bool
     reference: str = Field(description="Transcript timestamps supporting the conclusion, or '无'")
     evidence: list[EvidenceReference] = Field(default_factory=list)
+    validation_warning: str = Field(
+        default="",
+        description="Server-generated evidence validation warning; leave empty in model output",
+    )
 
     @model_validator(mode="after")
     def fill_rcm_id(self) -> "RCMRowAnalysis":
@@ -104,6 +108,7 @@ class RCMAnalysisJobResponse(BaseModel):
     stage: str
     message: str
     analysis: RCMRootAnalysis | None = None
+    batch_results: list[RCMRowAnalysis] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None
 

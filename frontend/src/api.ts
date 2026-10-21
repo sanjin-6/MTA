@@ -176,6 +176,7 @@ export async function analyzeRCMWithProgress(
     let settled = false;
     let polling = false;
     let pollTimer: number | undefined;
+    const partialResults = new Map<string, RCMRootAnalysis["results"][number]>();
 
     const finish = (callback: () => void) => {
       if (settled) return;
@@ -185,7 +186,20 @@ export async function analyzeRCMWithProgress(
       callback();
     };
     const applyUpdate = (update: RCMAnalysisJob) => {
-      onProgress(update);
+      for (const result of update.analysis?.results ?? []) {
+        partialResults.set(result.objective_no, result);
+      }
+      for (const result of update.batch_results ?? []) {
+        partialResults.set(result.objective_no, result);
+      }
+      onProgress({
+        ...update,
+        analysis: update.analysis
+          ? { results: [...partialResults.values()] }
+          : partialResults.size
+            ? { results: [...partialResults.values()] }
+            : null,
+      });
       if (update.status === "completed") {
         const analysis = update.analysis;
         if (!analysis) {
@@ -237,10 +251,12 @@ export async function analyzeRCMWithProgress(
 export async function exportWorkpaper(
   file: File,
   analysis: RCMRootAnalysis,
+  transcript: string,
 ): Promise<void> {
   const body = new FormData();
   body.append("file", file);
   body.append("analysis", JSON.stringify(analysis));
+  body.append("transcript", transcript);
   const response = await fetchResponse("/export", { method: "POST", body });
   if (!response.ok) {
     let message = `底稿导出失败（HTTP ${response.status}）`;

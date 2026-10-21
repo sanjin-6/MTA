@@ -72,6 +72,15 @@ def _analysis() -> RCMRootAnalysis:
                 deficiency="复核控制未获访谈证据支持。",
                 is_deficiency=True,
                 reference="00:01:10-00:01:25",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="interview.wav",
+                        start=70,
+                        end=85,
+                        quote="每月编制银行对账",
+                    )
+                ],
             ),
             RCMRowAnalysis(
                 objective_no="2",
@@ -82,6 +91,15 @@ def _analysis() -> RCMRootAnalysis:
                 deficiency="无",
                 is_deficiency=False,
                 reference="00:02:00-00:02:18",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="interview.wav",
+                        start=120,
+                        end=138,
+                        quote="经理审批付款",
+                    )
+                ],
             ),
         ]
     )
@@ -120,6 +138,15 @@ def test_exports_to_matching_columns_in_provided_template() -> None:
                 deficiency="无",
                 is_deficiency=False,
                 reference="00:01:10-00:01:25",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="interview.wav",
+                        start=70,
+                        end=85,
+                        quote="每月编制银行对账，经理复核",
+                    )
+                ],
             )
         ]
     )
@@ -136,7 +163,8 @@ def test_exports_to_matching_columns_in_provided_template() -> None:
     assert worksheet["G2"].value == "受访者说明每月完成对账并由经理复核。"
     assert worksheet["H2"].value == "无"
     assert worksheet["I2"].value == "无"
-    assert worksheet["J2"].value == "00:01:10-00:01:25"
+    assert worksheet["J2"].value.startswith("00:01:10-00:01:25\n")
+    assert "interview.wav [recording-1] 70s–85s" in worksheet["J2"].value
 
 
 def test_export_preserves_template_and_highlights_deficiency() -> None:
@@ -152,7 +180,8 @@ def test_export_preserves_template_and_highlights_deficiency() -> None:
     )
     assert worksheet["I2"].value == "未提及复核证据。"
     assert worksheet["J2"].value == "复核控制未获访谈证据支持。"
-    assert worksheet["K2"].value == "00:01:10-00:01:25"
+    assert worksheet["K2"].value.startswith("00:01:10-00:01:25\n")
+    assert "interview.wav [recording-1] 70s–85s" in worksheet["K2"].value
     assert worksheet["J2"].fill.fgColor.rgb == "00FADBD8"
     assert worksheet["J2"].font.bold is True
     assert worksheet["J2"].font.italic is True
@@ -214,6 +243,26 @@ def test_export_rejects_duplicate_analysis_identifiers() -> None:
         export_workpaper(_workbook_bytes(), duplicate)
 
 
+def test_export_rejects_classification_without_quoted_recording_evidence() -> None:
+    analysis = RCMRootAnalysis(
+        results=[
+            RCMRowAnalysis(
+                objective_no="1.1",
+                current_control_activities="每月完成对账",
+                control_frequency="每月",
+                walkthrough_document="每月完成对账",
+                control_gap="",
+                deficiency="",
+                is_deficiency=False,
+                reference="",
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="no quoted recording evidence"):
+        export_workpaper(_workbook_bytes(), analysis)
+
+
 def test_follow_up_export_appends_analysis_without_replacing_prior_round() -> None:
     first_export = export_workpaper(_provided_template_bytes(), _analysis_for_objective("1", "第一轮访谈"))
     second_export = export_workpaper(first_export, _analysis_for_objective("1", "第二轮访谈"))
@@ -232,6 +281,7 @@ def test_export_includes_evidence_recording_and_time_range_in_reference() -> Non
             source_name="interview.wav",
             start=12,
             end=18,
+            quote="月度银行对账",
         )
     ]
 
@@ -253,6 +303,15 @@ def _analysis_for_objective(objective_no: str, text: str) -> RCMRootAnalysis:
                 deficiency="无",
                 is_deficiency=False,
                 reference="",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="interview.wav",
+                        start=1,
+                        end=2,
+                        quote=text,
+                    )
+                ],
             )
         ]
     )
