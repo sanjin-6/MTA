@@ -182,11 +182,19 @@ def test_transcription_job_rejects_unknown_id() -> None:
 def test_rcm_analysis_job_publishes_sse_progress_and_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_analyze(objectives, transcript, progress_callback=None, historical_rcm=None):
+    def fake_analyze(
+        objectives,
+        transcript,
+        progress_callback=None,
+        historical_rcm=None,
+        warning_callback=None,
+    ):
         assert transcript == "访谈逐字稿"
         assert historical_rcm is None
         assert progress_callback is not None
         progress_callback(35, "模型正在分析")
+        assert warning_callback is not None
+        warning_callback("测试警告：目标 1 缺少可播放证据")
         return RCMRootAnalysis(results=[
             RCMRowAnalysis(
                 objective_no=objectives[0].objective_no,
@@ -225,6 +233,7 @@ def test_rcm_analysis_job_publishes_sse_progress_and_result(
 
     assert status.json()["status"] == "completed"
     assert status.json()["analysis"]["results"][0]["objective_no"] == "1"
+    assert status.json()["warnings"] == ["测试警告：目标 1 缺少可播放证据"]
     payloads = [
         json.loads(line.removeprefix("data: "))
         for line in events.text.splitlines()
@@ -280,7 +289,13 @@ def test_rcm_analysis_job_accepts_historical_workpaper_without_transcript(
 ) -> None:
     captured: dict[str, object] = {}
 
-    def fake_analyze(objectives, transcript, progress_callback=None, historical_rcm=None):
+    def fake_analyze(
+        objectives,
+        transcript,
+        progress_callback=None,
+        historical_rcm=None,
+        warning_callback=None,
+    ):
         captured["transcript"] = transcript
         captured["historical_rcm"] = historical_rcm
         captured["objective_no"] = objectives[0].objective_no
@@ -339,7 +354,13 @@ def test_rcm_analysis_job_accepts_historical_csv_with_transcript(
 ) -> None:
     captured: dict[str, object] = {}
 
-    def fake_analyze(objectives, transcript, progress_callback=None, historical_rcm=None):
+    def fake_analyze(
+        objectives,
+        transcript,
+        progress_callback=None,
+        historical_rcm=None,
+        warning_callback=None,
+    ):
         captured["transcript"] = transcript
         captured["historical_rcm"] = historical_rcm
         return RCMRootAnalysis(results=[

@@ -100,6 +100,15 @@ export default function StepThreeRcm({
           <strong>RCM 诊断未完成：</strong>{analysisJob.error || analysisJob.message}
         </div>
       )}
+      {!analyzing && analysisJob?.status === "completed" && !!analysisJob.warnings?.length && (
+        <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-5 text-amber-900">
+          <strong>诊断已完成，但部分结论因缺少可播放证据而未采用：</strong>
+          <ul className="mt-1 list-inside list-disc">
+            {analysisJob.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+          </ul>
+          <p className="mt-1">请在溯源页复核这些控制目标；未采用的内容不会作为诊断结论导出。</p>
+        </div>
+      )}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end">

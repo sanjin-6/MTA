@@ -392,7 +392,7 @@ def test_retries_once_when_classified_findings_have_no_playable_evidence(
     assert analysis.results[0].evidence[0].source_name == "interview.wav"
 
 
-def test_still_rejects_classified_findings_after_evidence_repair(
+def test_clears_unsupported_findings_after_evidence_repair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
@@ -406,11 +406,22 @@ def test_still_rejects_classified_findings_after_evidence_repair(
     response = RCMRootAnalysis(
         results=[
             _result("1").model_copy(
-                update={"current_control_activities": "每月完成审批"}
+                update={
+                    "current_control_activities": "每月完成审批",
+                    "control_frequency": "每月",
+                    "walkthrough_document": "已完成审批",
+                    "control_gap": "审批未完整",
+                    "deficiency": "审批未完整",
+                    "is_deficiency": True,
+                    "updated_status": "缺陷",
+                    "change_type": "新增缺陷",
+                    "reference": "00:00:01-00:00:05",
+                }
             )
         ]
     ).model_dump_json()
     calls = 0
+    warnings: list[str] = []
 
     def create_completion(**kwargs: object) -> object:
         nonlocal calls
@@ -427,14 +438,27 @@ def test_still_rejects_classified_findings_after_evidence_repair(
         ),
     )
 
-    with pytest.raises(LLMAnalysisError, match="without playable evidence: 1"):
-        analyze_rcm(
-            [objective],
-            "[source_id=recording-1; file=interview.wav] "
-            "[00:00:01-00:00:05] A: 每月完成审批",
-        )
+    analysis = analyze_rcm(
+        [objective],
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批",
+        warning_callback=warnings.append,
+    )
 
     assert calls == 2
+    result = analysis.results[0]
+    assert result.current_control_activities == ""
+    assert result.control_frequency == ""
+    assert result.walkthrough_document == ""
+    assert result.control_gap == ""
+    assert result.deficiency == ""
+    assert result.is_deficiency is False
+    assert result.updated_status == ""
+    assert result.change_type == ""
+    assert result.reference == ""
+    assert result.evidence == []
+    assert len(warnings) == 1
+    assert warnings[0].endswith("缺少可播放证据的归类结论已清空：1")
 
 
 def test_openai_analysis_keeps_structured_outputs(

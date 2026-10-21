@@ -178,18 +178,7 @@ def _validate_analysis(
                     "The model returned evidence timestamps outside the transcript: "
                     + ", ".join(invalid_ranges)
                 )
-            missing_evidence = sorted(
-                result.objective_no
-                for result in analysis.results
-                if (
-                    result.current_control_activities
-                    or result.walkthrough_document
-                    or result.control_gap
-                    or result.reference
-                    or (result.is_deficiency and result.deficiency)
-                )
-                and not result.evidence
-            )
+            missing_evidence = _missing_playable_evidence_objectives(analysis)
             if missing_evidence:
                 raise LLMAnalysisError(
                     _MISSING_PLAYABLE_EVIDENCE_ERROR + ", ".join(missing_evidence)
@@ -200,6 +189,59 @@ def _validate_analysis(
                         evidence.source_id, evidence.source_name
                     )
     return analysis
+
+
+def _missing_playable_evidence_objectives(
+    analysis: RCMRootAnalysis,
+) -> list[str]:
+    return sorted(
+        result.objective_no
+        for result in analysis.results
+        if _has_classified_findings_without_evidence(result)
+    )
+
+
+def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
+    return bool(
+        result.current_control_activities
+        or result.control_frequency
+        or result.walkthrough_document
+        or result.control_gap
+        or result.deficiency
+        or result.reference
+    ) and not result.evidence
+
+
+def _clear_unplayable_findings(
+    analysis: RCMRootAnalysis,
+    *,
+    preserve_historical_status: bool,
+) -> RCMRootAnalysis:
+    cleaned_results = []
+    for result in analysis.results:
+        if not _has_classified_findings_without_evidence(result):
+            cleaned_results.append(result)
+            continue
+        updates = {
+            "current_control_activities": "",
+            "control_frequency": "",
+            "walkthrough_document": "",
+            "control_gap": "",
+            "deficiency": "",
+            "is_deficiency": False,
+            "reference": "",
+            "evidence": [],
+        }
+        if not preserve_historical_status:
+            updates.update(
+                {
+                    "historical_status": "",
+                    "updated_status": "",
+                    "change_type": "",
+                }
+            )
+        cleaned_results.append(result.model_copy(update=updates))
+    return RCMRootAnalysis(results=cleaned_results)
 
 
 def _timestamp_seconds(hours: str, minutes: str, seconds: str) -> float:
@@ -345,6 +387,7 @@ def _analyze_rcm_batch(
     transcript: str,
     historical_rcm: str | None = None,
     progress_callback: Callable[[int, str], None] | None = None,
+    warning_callback: Callable[[str], None] | None = None,
 ) -> RCMRootAnalysis:
     provider, api_key, base_url, model = _client_settings()
     if progress_callback:
@@ -453,6 +496,22 @@ def _analyze_rcm_batch(
                     ]
                 )
                 analysis = request_analysis()
+                if analysis is not None:
+                    missing_evidence = _missing_playable_evidence_objectives(analysis)
+                    if missing_evidence:
+                        logger.warning(
+                            "Clearing unsupported RCM findings after evidence repair: %s",
+                            ", ".join(missing_evidence),
+                        )
+                        if warning_callback:
+                            warning_callback(
+                                "缺少可播放证据的归类结论已清空："
+                                + "、".join(missing_evidence)
+                            )
+                        analysis = _clear_unplayable_findings(
+                            analysis,
+                            preserve_historical_status=bool(historical_rcm),
+                        )
     except APITimeoutError as exc:
         logger.error(
             "%s analysis request timed out after %s seconds.",
@@ -621,10 +680,22 @@ def _run_analysis_request(
     objective_batch_count: int,
     progress_callback: Callable[[int, str], None] | None,
     historical_rcm: str | None = None,
+    warning_callback: Callable[[str], None] | None = None,
 ) -> RCMRootAnalysis:
     try:
         return _analyze_rcm_batch(
-            objective_batch, transcript_chunk, historical_rcm, progress_callback
+            objective_batch,
+            transcript_chunk,
+            historical_rcm,
+            progress_callback,
+            (
+                lambda message: warning_callback(
+                    f"访谈片段 {transcript_index + 1}/{transcript_chunk_count}、"
+                    f"控制目标批次 {objective_index + 1}/{objective_batch_count}：{message}"
+                )
+                if warning_callback
+                else None
+            ),
         )
     except LLMAnalysisError as exc:
         raise LLMAnalysisError(
@@ -640,6 +711,7 @@ def _run_analysis_requests_concurrently(
     partial_rows: dict[str, list[RCMRowAnalysis]],
     progress_callback: Callable[[int, str], None] | None,
     historical_rcm: str | None = None,
+    warning_callback: Callable[[str], None] | None = None,
 ) -> None:
     total_requests = len(requests)
     transcript_chunk_count = len(transcript_chunks)
@@ -703,6 +775,7 @@ def _run_analysis_requests_concurrently(
                 transcript_index, objective_index, progress, message
             ),
             historical_rcm,
+            warning_callback,
         )
         return transcript_index, objective_index, partial_analysis
 
@@ -735,6 +808,7 @@ def analyze_rcm(
     transcript: str,
     progress_callback: Callable[[int, str], None] | None = None,
     historical_rcm: str | None = None,
+    warning_callback: Callable[[str], None] | None = None,
 ) -> RCMRootAnalysis:
     if not objectives:
         _client_settings()
@@ -772,6 +846,7 @@ def analyze_rcm(
             len(objective_batches),
             progress_callback,
             historical_rcm,
+            warning_callback,
         )
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
@@ -783,6 +858,7 @@ def analyze_rcm(
             partial_rows,
             progress_callback,
             historical_rcm,
+            warning_callback,
         )
 
     merged = RCMRootAnalysis(

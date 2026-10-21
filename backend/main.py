@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,6 +116,14 @@ async def _run_rcm_analysis_job(
         ),
     )
     event_loop = asyncio.get_running_loop()
+    analysis_warnings: list[str] = []
+    warnings_lock = threading.Lock()
+
+    def report_warning(message: str) -> None:
+        logger.warning("RCM analysis job %s: %s", job_id, message)
+        with warnings_lock:
+            if message not in analysis_warnings:
+                analysis_warnings.append(message)
 
     def report_progress(progress: int, message: str) -> None:
         stage = (
@@ -140,7 +149,12 @@ async def _run_rcm_analysis_job(
 
     try:
         analysis = await run_in_threadpool(
-            analyze_rcm, objectives, transcript, report_progress, historical_rcm
+            analyze_rcm,
+            objectives,
+            transcript,
+            report_progress,
+            historical_rcm,
+            report_warning,
         )
         _publish_rcm_analysis_event(
             job_id,
@@ -151,6 +165,7 @@ async def _run_rcm_analysis_job(
                 stage="completed",
                 message="RCM 诊断完成",
                 analysis=analysis,
+                warnings=analysis_warnings.copy(),
             ),
         )
     except LLMAnalysisError as exc:

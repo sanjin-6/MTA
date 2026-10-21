@@ -104,6 +104,7 @@ class RCMAnalysisJobResponse(BaseModel):
     stage: str
     message: str
     analysis: RCMRootAnalysis | None = None
+    warnings: list[str] = Field(default_factory=list)
     error: str | None = None
 
 

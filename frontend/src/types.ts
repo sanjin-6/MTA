@@ -88,5 +88,6 @@ export interface RCMAnalysisJob {
   stage: string;
   message: string;
   analysis?: RCMRootAnalysis | null;
+  warnings?: string[];
   error?: string | null;
 }
