@@ -229,6 +229,13 @@ def _validate_analysis(
         problems.append("results are not in the original RCM order")
     if problems:
         raise LLMAnalysisError("The model returned an incomplete or invalid RCM mapping (" + "; ".join(problems) + ").")
+    objectives_by_id = {
+        objective.objective_no: objective for objective in objectives
+    }
+    for result in analysis.results:
+        result.control_objective = objectives_by_id[
+            result.objective_no
+        ].control_objective
     source_ids = (
         set(re.findall(r"\[source_id=([^;\]]+);", transcript))
         if transcript
@@ -300,23 +307,13 @@ def _validate_analysis(
                     "quoted text does not match the transcript"
                 )
         has_diagnosis_contract = bool(
-            result.control_objective
-            or result.conclusion_status is not None
+            result.conclusion_status is not None
             or result.is_ai_inferred
             or result.is_insufficient_evidence
             or result.source_quote_snippets
             or result.defects_identified
         )
         if has_diagnosis_contract:
-            expected_objective = next(
-                objective.control_objective
-                for objective in objectives
-                if objective.objective_no == result.objective_no
-            )
-            if result.control_objective != expected_objective:
-                evidence_problems.setdefault(result.objective_no, []).append(
-                    "control objective does not match the RCM"
-                )
             status = result.conclusion_status
             if status in {"effective", "deficient"}:
                 if result.is_insufficient_evidence:
@@ -398,7 +395,6 @@ def _validate_analysis(
             any(
                 message
                 in {
-                    "control objective does not match the RCM",
                     "concluded diagnosis is also marked as insufficient",
                     "deficient diagnosis has no defect description",
                     "deficient status does not match is_deficiency",

@@ -1499,6 +1499,51 @@ def test_validates_diagnosis_branches_and_quote_snippets() -> None:
     ).results[0].source_quote_snippets == []
 
 
+def test_validation_uses_rcm_control_objective_instead_of_model_rewording() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每笔付款均由主管事前审批"
+    )
+    result = RCMRowAnalysis(
+        objective_no="1",
+        control_objective="主管需要审批每笔付款",
+        conclusion_status="effective",
+        source_quote_snippets=["每笔付款均由主管事前审批"],
+        current_control_activities="主管事前审批每笔付款",
+        control_frequency="每笔",
+        walkthrough_document="付款前由主管审批",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="00:00:01-00:00:05",
+        evidence=[
+            EvidenceReference(
+                source_id="recording-1",
+                source_name="interview.wav",
+                start=1,
+                end=5,
+                speaker="A",
+                quote="每笔付款均由主管事前审批",
+            )
+        ],
+    )
+
+    validated = _validate_analysis(
+        RCMRootAnalysis(results=[result]),
+        [objective],
+        transcript,
+    )
+
+    assert validated.results[0].control_objective == objective.control_objective
+    assert validated.results[0].conclusion_status == "effective"
+
+
 def test_rejects_inconsistent_or_unverifiable_diagnosis_states() -> None:
     objective = RCMObjective(
         objective_no="1",
@@ -1523,7 +1568,7 @@ def test_rejects_inconsistent_or_unverifiable_diagnosis_states() -> None:
         evidence=[],
     )
 
-    with pytest.raises(LLMAnalysisError, match="invalid RCM diagnosis state"):
+    with pytest.raises(LLMAnalysisError, match="without playable evidence"):
         _validate_analysis(
             RCMRootAnalysis(results=[inconsistent_unmentioned]),
             [objective],
