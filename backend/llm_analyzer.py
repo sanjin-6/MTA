@@ -742,7 +742,11 @@ _SEMANTIC_SUMMARY_INSTRUCTION = (
     "quote 必须是单一逐字稿行中的原文片段，start/end 必须落在该行的原始时间范围内；"
     "不得改写、拼接不同录音或编造时间戳。"
     "evidence 用于让后续 RCM 判断回查原文；摘要自身不是审计证据。若片段没有可整理的相关事实，"
-    "facts 返回空数组。只返回符合 schema 的 JSON，不要 Markdown 或其他说明。"
+    "facts 返回空数组。只返回 JSON 对象，顶层格式必须为 "
+    '{"facts":[{"summary":"事实概述","evidence":[{"source_id":"原始 source_id",'
+    '"source_name":"原始文件名","speaker":"说话人","quote":"逐字稿原文",'
+    '"start":1.0,"end":5.0}]}]}，不得将数组直接作为 JSON 顶层。'
+    "start 和 end 必须使用与逐字稿一致的秒数数值。不要 Markdown 或其他说明。"
 )
 
 
@@ -790,6 +794,102 @@ def _validate_semantic_summary(
         transcript,
     )
     return summary
+
+
+_SEMANTIC_TIMESTAMP_PATTERN = re.compile(
+    r"^(?:(?P<hours>\d{1,2}):)?(?P<minutes>\d{1,2}):"
+    r"(?P<seconds>\d{2}(?:\.\d+)?)$"
+)
+
+
+def _semantic_timestamp_seconds(value: object, field_name: str) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        normalized = value.strip()
+        match = _SEMANTIC_TIMESTAMP_PATTERN.fullmatch(normalized)
+        if match:
+            hours = int(match.group("hours") or 0)
+            minutes = int(match.group("minutes"))
+            seconds = float(match.group("seconds"))
+            if minutes < 60 and seconds < 60:
+                return hours * 3600 + minutes * 60 + seconds
+        try:
+            return float(normalized)
+        except ValueError:
+            pass
+    raise ValueError(
+        f"Semantic summary evidence {field_name} must be seconds or a timestamp."
+    )
+
+
+def _parse_semantic_summary(content: str) -> InterviewSemanticSummary:
+    payload = json.loads(content)
+    if isinstance(payload, list):
+        facts = payload
+    elif isinstance(payload, dict):
+        facts = payload.get("facts")
+    else:
+        facts = None
+    if not isinstance(facts, list):
+        raise ValueError(
+            "Semantic summary must be a JSON object with a facts array "
+            "or a JSON array of facts."
+        )
+
+    normalized_facts: list[dict[str, object]] = []
+    for fact_index, fact in enumerate(facts):
+        if not isinstance(fact, dict):
+            raise ValueError(f"Semantic summary fact {fact_index + 1} must be an object.")
+        summary_text = fact.get("summary", fact.get("fact"))
+        evidence_items = fact.get("evidence")
+        if not isinstance(summary_text, str) or not summary_text.strip():
+            raise ValueError(
+                f"Semantic summary fact {fact_index + 1} must include summary or fact text."
+            )
+        if not isinstance(evidence_items, list):
+            raise ValueError(
+                f"Semantic summary fact {fact_index + 1} must include an evidence array."
+            )
+
+        normalized_evidence: list[dict[str, object]] = []
+        for evidence_index, item in enumerate(evidence_items):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Semantic summary evidence {fact_index + 1}.{evidence_index + 1} "
+                    "must be an object."
+                )
+            evidence = dict(item)
+            evidence["source_name"] = evidence.get(
+                "source_name",
+                evidence.get("file_name", evidence.get("filename", "")),
+            )
+            evidence["speaker"] = evidence.get(
+                "speaker",
+                evidence.get("speaker_name", ""),
+            )
+            evidence["quote"] = evidence.get(
+                "quote",
+                evidence.get("original_quote", evidence.get("text", "")),
+            )
+            start = evidence.get("start", evidence.get("start_time"))
+            end = evidence.get("end", evidence.get("end_time"))
+            evidence["start"] = _semantic_timestamp_seconds(
+                start,
+                f"{fact_index + 1}.{evidence_index + 1}.start",
+            )
+            evidence["end"] = _semantic_timestamp_seconds(
+                end,
+                f"{fact_index + 1}.{evidence_index + 1}.end",
+            )
+            normalized_evidence.append(evidence)
+        normalized_facts.append(
+            {
+                "summary": summary_text,
+                "evidence": normalized_evidence,
+            }
+        )
+    return InterviewSemanticSummary.model_validate({"facts": normalized_facts})
 
 
 def _summarize_transcript_chunk(
@@ -847,7 +947,7 @@ def _summarize_transcript_chunk(
                 content = "".join(content_parts)
                 if not content:
                     raise LLMAnalysisError("Qwen 未返回访谈语义整理结果。")
-                return InterviewSemanticSummary.model_validate_json(content)
+                return _parse_semantic_summary(content)
 
             response = client.beta.chat.completions.parse(
                 model=model,
@@ -894,7 +994,7 @@ def _summarize_transcript_chunk(
         raise LLMAnalysisError(
             f"{provider} 访谈语义整理请求失败，请检查模型服务配置与日志。"
         ) from exc
-    except (json.JSONDecodeError, ValidationError, _EvidenceValidationError) as exc:
+    except (json.JSONDecodeError, ValidationError, ValueError, _EvidenceValidationError) as exc:
         raise LLMAnalysisError(
             f"{provider} 访谈语义整理未通过结构或原文证据校验：{exc}"
         ) from exc

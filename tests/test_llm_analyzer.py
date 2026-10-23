@@ -1603,6 +1603,78 @@ def test_semantic_summary_requires_verifiable_original_evidence(
         llm_analyzer._summarize_transcript_chunk(transcript)
 
 
+def test_semantic_summary_accepts_qwen_fact_list_and_timestamp_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", _REAL_SUMMARIZER)
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:01:29-00:01:31] A: 市场监督部门会来检查相关记录"
+    )
+    response = [
+        {
+            "fact": "受访者表示市场监督部门会检查相关记录。",
+            "evidence": [
+                {
+                    "source_id": "recording-1",
+                    "file_name": "interview.wav",
+                    "speaker": "A",
+                    "quote": "市场监督部门会来检查相关记录",
+                    "start_time": "00:01:29",
+                    "end_time": "00:01:31",
+                }
+            ],
+        }
+    ]
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: _FakeCompletionStream(
+                        llm_analyzer.json.dumps(response, ensure_ascii=False)
+                    )
+                )
+            )
+        ),
+    )
+
+    summary = llm_analyzer._summarize_transcript_chunk(transcript)
+
+    assert len(summary.facts) == 1
+    assert summary.facts[0].summary == "受访者表示市场监督部门会检查相关记录。"
+    assert summary.facts[0].evidence[0].start == 89
+    assert summary.facts[0].evidence[0].end == 91
+    assert summary.facts[0].evidence[0].source_name == "interview.wav"
+
+
+def test_semantic_summary_rejects_invalid_root_and_timestamp_shapes() -> None:
+    with pytest.raises(ValueError, match="JSON object with a facts array"):
+        llm_analyzer._parse_semantic_summary('{"summary":"not a facts array"}')
+
+    with pytest.raises(ValueError, match="must be seconds or a timestamp"):
+        llm_analyzer._parse_semantic_summary(
+            llm_analyzer.json.dumps(
+                [
+                    {
+                        "fact": "事实",
+                        "evidence": [
+                            {
+                                "source_id": "recording-1",
+                                "quote": "原文",
+                                "start_time": "not-a-time",
+                                "end_time": "00:00:05",
+                            }
+                        ],
+                    }
+                ]
+            )
+        )
+
+
 def test_each_transcript_chunk_is_summarized_once_and_reused_across_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
