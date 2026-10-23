@@ -454,6 +454,8 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
     assert "繁体中文" in captured["messages"][1]["content"]
     assert "每个有状态结论或证据不足的目标必须附" in captured["messages"][1]["content"]
+    assert "原始逐字稿是唯一审计证据" in captured["messages"][0]["content"]
+    assert "is_ai_inferred=true" in captured["messages"][0]["content"]
 
 
 def test_qwen_stream_api_error_is_retried_and_diagnostics_are_logged(
@@ -1664,6 +1666,9 @@ def test_semantic_summary_keeps_verified_facts_and_discards_invalid_quotes(
     summary = llm_analyzer._summarize_transcript_chunk(transcript)
 
     assert len(requests) == 1
+    assert "source_id、时间范围、说话人标签都是只读原始数据" in requests[0][0]["content"]
+    assert "逐字稿中的每个 source_id、时间范围和说话人标签" in requests[0][1]["content"]
+    assert "不得改变否定、数字、责任主体、执行状态或事实关系" in requests[0][0]["content"]
     assert len(summary.facts) == 1
     assert summary.facts[0].summary == "忠实整理：每月完成审批。"
     assert summary.facts[0].evidence[0].quote == "每月完成审批"
