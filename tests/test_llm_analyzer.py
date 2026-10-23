@@ -447,7 +447,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"is_deficiency":false' in captured["messages"][1]["content"]
     assert '"source_name":"file name from transcript"' in captured["messages"][1]["content"]
     assert "访谈逐字稿" in captured["messages"][1]["content"]
-    assert "访谈未提及、证据不足或无法核实本身不得判为缺陷" in captured["messages"][1]["content"]
+    assert "只有相关原话确实过于含糊、无法形成合理判断时" in captured["messages"][1]["content"]
     assert "频率未提及本身不能决定有效或缺陷" in captured["messages"][1]["content"]
     assert "不要求每个字段各自对应专属" in captured["messages"][1]["content"]
     assert "没有适用内容时使用空字串" in captured["messages"][1]["content"]
@@ -1559,7 +1559,7 @@ def test_rejects_inconsistent_or_unverifiable_diagnosis_states() -> None:
         )
 
 
-def test_semantic_summary_requires_verifiable_original_evidence(
+def test_semantic_summary_discards_unverifiable_quote_without_failing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
@@ -1569,41 +1569,47 @@ def test_semantic_summary_requires_verifiable_original_evidence(
         "[source_id=recording-1; file=interview.wav] "
         "[00:00:01-00:00:05] A: 每月完成审批"
     )
-    summary = InterviewSemanticSummary(
-        facts=[
-            InterviewFact(
-                summary="每月完成审批。",
-                evidence=[
-                    EvidenceReference(
-                        source_id="recording-1",
-                        start=1,
-                        end=5,
-                        speaker="A",
-                        quote="每周完成审批",
-                    )
-                ],
-            )
-        ]
-    )
+    response = [
+        {
+            "fact": "受访者表示每月完成审批。",
+            "evidence": {
+                "source_id": "recording-1",
+                "file_name": "interview.wav",
+                "speaker": "A",
+                "quote": "每周完成审批",
+                "start_seconds": 1,
+                "end_seconds": 5,
+            },
+        }
+    ]
+    calls = 0
+
+    def create_completion(**request: object) -> object:
+        nonlocal calls
+        calls += 1
+        return _FakeCompletionStream(
+            llm_analyzer.json.dumps(response, ensure_ascii=False)
+        )
+
     monkeypatch.setattr(
         llm_analyzer,
         "OpenAI",
         lambda **kwargs: SimpleNamespace(
             chat=SimpleNamespace(
                 completions=SimpleNamespace(
-                    create=lambda **request: _FakeCompletionStream(
-                        summary.model_dump_json()
-                    )
+                    create=create_completion
                 )
             )
         ),
     )
 
-    with pytest.raises(LLMAnalysisError, match="未通过结构或原文证据校验"):
-        llm_analyzer._summarize_transcript_chunk(transcript)
+    summary = llm_analyzer._summarize_transcript_chunk(transcript)
+
+    assert calls == 1
+    assert summary.facts == []
 
 
-def test_semantic_summary_retries_once_when_quote_does_not_match_transcript(
+def test_semantic_summary_keeps_verified_facts_and_discards_invalid_quotes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
@@ -1613,39 +1619,34 @@ def test_semantic_summary_retries_once_when_quote_does_not_match_transcript(
         "[source_id=recording-1; file=interview.wav] "
         "[00:00:01-00:00:05] A: 每月完成审批"
     )
-    responses = [
-        [
-            {
-                "fact": "受访者表示每月完成审批。",
-                "evidence": {
-                    "source_id": "recording-1",
-                    "file_name": "interview.wav",
-                    "speaker": "A",
-                    "quote": "每周完成审批",
-                    "start_seconds": 1,
-                    "end_seconds": 5,
-                },
-            }
-        ],
-        [
-            {
-                "fact": "受访者表示每月完成审批。",
-                "evidence": {
-                    "source_id": "recording-1",
-                    "file_name": "interview.wav",
-                    "speaker": "A",
-                    "quote": "每月完成审批",
-                    "start_seconds": 1,
-                    "end_seconds": 5,
-                },
-            }
-        ],
+    response = [
+        {
+            "fact": "不可靠的整理内容。",
+            "evidence": {
+                "source_id": "recording-1",
+                "file_name": "interview.wav",
+                "speaker": "A",
+                "quote": "每周完成审批",
+                "start_seconds": 1,
+                "end_seconds": 5,
+            },
+        },
+        {
+            "fact": "忠实整理：每月完成审批。",
+            "evidence": {
+                "source_id": "recording-1",
+                "file_name": "interview.wav",
+                "speaker": "A",
+                "quote": "每月完成审批",
+                "start_seconds": 1,
+                "end_seconds": 5,
+            },
+        },
     ]
     requests: list[list[dict[str, str]]] = []
 
     def create_completion(**kwargs: object) -> object:
         requests.append(kwargs["messages"])
-        response = responses[len(requests) - 1]
         return _FakeCompletionStream(
             llm_analyzer.json.dumps(response, ensure_ascii=False)
         )
@@ -1662,9 +1663,63 @@ def test_semantic_summary_retries_once_when_quote_does_not_match_transcript(
 
     summary = llm_analyzer._summarize_transcript_chunk(transcript)
 
-    assert len(requests) == 2
-    assert "未通过原文证据校验" in requests[1][-1]["content"]
+    assert len(requests) == 1
+    assert len(summary.facts) == 1
+    assert summary.facts[0].summary == "忠实整理：每月完成审批。"
     assert summary.facts[0].evidence[0].quote == "每月完成审批"
+
+
+def test_rcm_analysis_continues_with_original_transcript_when_summary_quotes_fail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", _REAL_SUMMARIZER)
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    invalid_summary = [
+        {
+            "fact": "每周完成审批。",
+            "evidence": {
+                "source_id": "recording-1",
+                "file_name": "interview.wav",
+                "speaker": "A",
+                "quote": "每周完成审批",
+                "start_seconds": 1,
+                "end_seconds": 5,
+            },
+        }
+    ]
+    response_messages: list[list[dict[str, str]]] = []
+
+    def create_completion(**kwargs: object) -> object:
+        messages = kwargs["messages"]
+        response_messages.append(messages)
+        if len(response_messages) == 1:
+            response = llm_analyzer.json.dumps(invalid_summary, ensure_ascii=False)
+        else:
+            response = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+        return _FakeCompletionStream(response)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([_objective("1")], transcript)
+
+    assert len(response_messages) == 2
+    analysis_prompt = response_messages[1][1]["content"]
+    assert transcript in analysis_prompt
+    assert "<interview_semantic_summary>" not in analysis_prompt
+    assert analysis.results[0].objective_no == "1"
 
 
 def test_semantic_summary_accepts_qwen_fact_list_and_timestamp_fields(
@@ -1794,7 +1849,7 @@ def test_semantic_summary_realigns_verified_quote_to_original_transcript_timing(
     assert evidence.quote == "市场监督部门会来检查相关记录"
 
 
-def test_semantic_summary_rejects_quote_that_cannot_be_found_in_source() -> None:
+def test_semantic_summary_discards_quote_that_cannot_be_found_in_source() -> None:
     transcript = (
         "[source_id=recording-1; file=interview.wav] "
         "[00:00:01-00:00:05] A: 每月完成审批"
@@ -1815,8 +1870,12 @@ def test_semantic_summary_rejects_quote_that_cannot_be_found_in_source() -> None
         ]
     )
 
-    with pytest.raises(ValueError, match="quote does not match the original transcript"):
-        llm_analyzer._canonicalize_semantic_evidence(summary, transcript)
+    canonical_summary = llm_analyzer._canonicalize_semantic_evidence(
+        summary,
+        transcript,
+    )
+
+    assert canonical_summary.facts == []
 
 
 def test_openai_compatible_summary_uses_normalizer_not_sdk_schema_parser(
@@ -1869,28 +1928,29 @@ def test_openai_compatible_summary_uses_normalizer_not_sdk_schema_parser(
     assert summary.facts[0].evidence[0].start == 11
 
 
-def test_semantic_summary_rejects_invalid_root_and_timestamp_shapes() -> None:
+def test_semantic_summary_rejects_invalid_root_and_discards_invalid_timestamps() -> None:
     with pytest.raises(ValueError, match="JSON object with a facts array"):
         llm_analyzer._parse_semantic_summary('{"summary":"not a facts array"}')
 
-    with pytest.raises(ValueError, match="must be seconds or a timestamp"):
-        llm_analyzer._parse_semantic_summary(
-            llm_analyzer.json.dumps(
-                [
-                    {
-                        "fact": "事实",
-                        "evidence": [
-                            {
-                                "source_id": "recording-1",
-                                "quote": "原文",
-                                "start_time": "not-a-time",
-                                "end_time": "00:00:05",
-                            }
-                        ],
-                    }
-                ]
-            )
+    summary = llm_analyzer._parse_semantic_summary(
+        llm_analyzer.json.dumps(
+            [
+                {
+                    "fact": "事实",
+                    "evidence": [
+                        {
+                            "source_id": "recording-1",
+                            "quote": "原文",
+                            "start_time": "not-a-time",
+                            "end_time": "00:00:05",
+                        }
+                    ],
+                }
+            ]
         )
+    )
+
+    assert summary.facts == []
 
 
 def test_each_transcript_chunk_is_summarized_once_and_reused_across_batches(

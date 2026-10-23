@@ -506,14 +506,14 @@ def _canonicalize_semantic_evidence(
     }
 
     canonical_facts: list[InterviewFact] = []
+    discarded_evidence_count = 0
     for fact in summary.facts:
         canonical_evidence: list[EvidenceReference] = []
         for evidence in fact.evidence:
             requested_quote, _ = _normalize_quote_for_alignment(evidence.quote)
             if len(requested_quote) < 2:
-                raise ValueError(
-                    "Semantic summary evidence quote is too short to verify reliably."
-                )
+                discarded_evidence_count += 1
+                continue
             matching_lines: list[
                 tuple[float, float, str, str, int, int]
             ] = []
@@ -530,10 +530,8 @@ def _canonicalize_semantic_evidence(
                     (start, end, speaker, text, original_start, original_end)
                 )
             if not matching_lines:
-                raise ValueError(
-                    "Semantic summary quote does not match the original transcript "
-                    f"for source_id {evidence.source_id}."
-                )
+                discarded_evidence_count += 1
+                continue
             matching_lines.sort(
                 key=lambda item: (
                     0
@@ -553,8 +551,16 @@ def _canonicalize_semantic_evidence(
                     quote=text[quote_start:quote_end],
                 )
             )
-        canonical_facts.append(
-            InterviewFact(summary=fact.summary, evidence=canonical_evidence)
+        if canonical_evidence:
+            canonical_facts.append(
+                InterviewFact(summary=fact.summary, evidence=canonical_evidence)
+            )
+    if discarded_evidence_count:
+        logger.warning(
+            "Discarded %d semantic summary citation(s) that could not be verified "
+            "against the transcript; continuing RCM analysis with verified facts "
+            "and the original transcript.",
+            discarded_evidence_count,
         )
     return InterviewSemanticSummary(facts=canonical_facts)
 
@@ -570,7 +576,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v5",
+        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v6",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -745,13 +751,15 @@ _OUTPUT_JSON_EXAMPLE = (
 
 _DIAGNOSIS_AND_INFERENCE_RULES = (
     "【诊断与自主推断规则】"
-    "1. 自主推断与标记：当访谈提及某控制目标相关内容时，可基于原文事实及该 RCM 目标的明确要求"
+    "1. 自主推断与标记：当访谈有与控制目标相关的原始内容时，可基于该原文事实及 RCM 明确要求"
     "自主判断 effective 或 deficient。凡结论包含 AI 自主逻辑推断，is_ai_inferred 必须为 true；"
     "结论由受访者原话直接明确陈述时为 false。不得仅凭目标本身、沉默或外部标准下结论；"
-    "访谈未提及、证据不足或无法核实本身不得判为缺陷。频率未提及本身不能决定有效或缺陷。"
-    "2. 证据不足与状态留空：若识别到目标相关内容但信息匮乏、含糊，无法合理推断，"
-    "conclusion_status 必须为 null，is_insufficient_evidence=true，is_ai_inferred=false；"
-    "提取相关原话到 source_quote_snippets，并提供可核验 evidence。不得用猜测填补证据。"
+    "没有可核实的相关访谈原文时不得形成结论。频率未提及本身不能决定有效或缺陷。"
+    "2. 有限证据下的推断：若已有相关原话但细节不完整，仍可结合上下文和 RCM 明确要求作合理判断；"
+    "只要结论不是受访者原话直接陈述，就必须将 is_ai_inferred=true，并提供支撑推断的原话片段及可核验录音证据。"
+    "不得把无法核实的摘要内容、模型补写的句子或不存在的引文当作证据。只有相关原话确实过于含糊、"
+    "无法形成合理判断时，才设 conclusion_status=null、is_insufficient_evidence=true、is_ai_inferred=false；"
+    "保留可核实的相关原话和证据，不得用猜测填补内容。"
     "3. 完全未提及：若当前逐字稿片段完全没有涉及该控制目标，conclusion_status=null，"
     "is_insufficient_evidence=false，is_ai_inferred=false，source_quote_snippets=[]，evidence=[]；"
     "所有新归类字段留空，不得无中生有地推断风险或合规。"
@@ -836,11 +844,12 @@ def _build_analysis_prompt(
 _SEMANTIC_SUMMARY_INSTRUCTION = (
     "你是访谈逐字稿的语义整理助手。请按事实顺序提取本片段中与内控流程、控制活动、"
     "执行频率、责任人、审批/复核、例外、未执行、尚未实施、计划、否定、不确定及前后因果有关的事实。"
-    "用简洁中文忠实概括每项事实，不改变受访者原意、不补充推断；严格区分已执行、未执行、计划中、"
-    "假设和不确定表述。保留可能影响语义的上下文，不将口语表达转换成确定但原文未表达的结论。"
-    "每项事实必须附至少一条原始 evidence：source_id、source_name、speaker、quote、start/end 秒数。"
+    "可以用简洁中文概括事实含义，但不得润色、纠正、改写、补全或改变原访谈逐字稿。"
+    "尤其 quote 字段必须从原文逐字复制连续片段，保留原有措辞、否定词、口语表达和原始错字；"
+    "不得把概括后的语句写入 quote。严格区分已执行、未执行、计划中、假设和不确定表述。"
+    "每项事实附原始 evidence：source_id、source_name、speaker、quote、start/end 秒数。"
     "quote 必须是单一逐字稿行中的原文片段，start/end 必须落在该行的原始时间范围内；"
-    "不得改写、拼接不同录音或编造时间戳。"
+    "不得改写、拼接不同录音或编造时间戳。无法找到逐字原文时不要输出该事实。"
     "evidence 用于让后续 RCM 判断回查原文；摘要自身不是审计证据。若片段没有可整理的相关事实，"
     "facts 返回空数组。只返回 JSON 对象，顶层格式必须为 "
     '{"facts":[{"summary":"事实概述","evidence":[{"source_id":"原始 source_id",'
@@ -852,7 +861,7 @@ _SEMANTIC_SUMMARY_INSTRUCTION = (
 
 def _summary_fingerprint(transcript: str) -> str:
     return hashlib.sha256(
-        ("semantic-summary-v2\0" + transcript).encode("utf-8")
+        ("semantic-summary-v3\0" + transcript).encode("utf-8")
     ).hexdigest()
 
 
@@ -938,29 +947,28 @@ def _parse_semantic_summary(content: str) -> InterviewSemanticSummary:
         )
 
     normalized_facts: list[dict[str, object]] = []
+    discarded_facts_count = 0
+    discarded_evidence_count = 0
     for fact_index, fact in enumerate(facts):
         if not isinstance(fact, dict):
-            raise ValueError(f"Semantic summary fact {fact_index + 1} must be an object.")
+            discarded_facts_count += 1
+            continue
         summary_text = fact.get("summary", fact.get("fact"))
         evidence_items = fact.get("evidence")
         if not isinstance(summary_text, str) or not summary_text.strip():
-            raise ValueError(
-                f"Semantic summary fact {fact_index + 1} must include summary or fact text."
-            )
+            discarded_facts_count += 1
+            continue
         if isinstance(evidence_items, dict):
             evidence_items = [evidence_items]
         if not isinstance(evidence_items, list):
-            raise ValueError(
-                f"Semantic summary fact {fact_index + 1} must include evidence as an object or array."
-            )
+            discarded_facts_count += 1
+            continue
 
         normalized_evidence: list[dict[str, object]] = []
         for evidence_index, item in enumerate(evidence_items):
             if not isinstance(item, dict):
-                raise ValueError(
-                    f"Semantic summary evidence {fact_index + 1}.{evidence_index + 1} "
-                    "must be an object."
-                )
+                discarded_evidence_count += 1
+                continue
             evidence = dict(item)
             evidence["source_name"] = evidence.get(
                 "source_name",
@@ -982,20 +990,37 @@ def _parse_semantic_summary(content: str) -> InterviewSemanticSummary:
                 "end",
                 evidence.get("end_seconds", evidence.get("end_time")),
             )
-            evidence["start"] = _semantic_timestamp_seconds(
-                start,
-                f"{fact_index + 1}.{evidence_index + 1}.start",
+            try:
+                evidence["start"] = _semantic_timestamp_seconds(
+                    start,
+                    f"{fact_index + 1}.{evidence_index + 1}.start",
+                )
+                evidence["end"] = _semantic_timestamp_seconds(
+                    end,
+                    f"{fact_index + 1}.{evidence_index + 1}.end",
+                )
+                normalized_evidence.append(
+                    EvidenceReference.model_validate(evidence).model_dump(
+                        mode="json"
+                    )
+                )
+            except (ValueError, ValidationError):
+                discarded_evidence_count += 1
+        if normalized_evidence:
+            normalized_facts.append(
+                {
+                    "summary": summary_text,
+                    "evidence": normalized_evidence,
+                }
             )
-            evidence["end"] = _semantic_timestamp_seconds(
-                end,
-                f"{fact_index + 1}.{evidence_index + 1}.end",
-            )
-            normalized_evidence.append(evidence)
-        normalized_facts.append(
-            {
-                "summary": summary_text,
-                "evidence": normalized_evidence,
-            }
+        else:
+            discarded_facts_count += 1
+    if discarded_facts_count or discarded_evidence_count:
+        logger.warning(
+            "Discarded %d unusable semantic summary fact(s) and %d malformed "
+            "citation(s); continuing RCM analysis from the original transcript.",
+            discarded_facts_count,
+            discarded_evidence_count,
         )
     return InterviewSemanticSummary.model_validate({"facts": normalized_facts})
 
@@ -1036,10 +1061,7 @@ def _summarize_transcript_chunk(
         },
     ]
 
-    last_response_content = ""
-
     def request_summary() -> InterviewSemanticSummary:
-        nonlocal last_response_content
         with _LLM_REQUEST_SEMAPHORE:
             response = client.chat.completions.create(
                 model=model,
@@ -1062,46 +1084,12 @@ def _summarize_transcript_chunk(
                 raise LLMAnalysisError(
                     f"{provider} 未返回访谈语义整理结果。"
                 )
-            last_response_content = content
             return _parse_semantic_summary(content)
 
     try:
-        for attempt in range(2):
-            summary = _request_with_retries(provider, request_summary)
-            try:
-                summary = _canonicalize_semantic_evidence(summary, transcript)
-                summary = _validate_semantic_summary(summary, transcript)
-                break
-            except (ValueError, ValidationError, _EvidenceValidationError) as exc:
-                if attempt == 1:
-                    raise
-                logger.warning(
-                    "%s semantic summary evidence validation failed; requesting "
-                    "one correction (%s).",
-                    provider,
-                    type(exc).__name__,
-                )
-                messages.extend(
-                    [
-                        {"role": "assistant", "content": last_response_content},
-                        {
-                            "role": "user",
-                            "content": (
-                                "上一版语义整理未通过原文证据校验："
-                                f"{exc}\n请重新核对下方原始逐字稿并修正后重答。"
-                                "每个 fact 的 evidence.quote 必须逐字复制其 source_id 对应原文中的连续片段，"
-                                "不能概述、改写、合并或补全；start_seconds/end_seconds 必须使用该原文行的"
-                                "实际时间范围。source_id 必须与原文完全一致。无法找到直接原文证据的事实"
-                                "请从 facts 删除，不要编造。仍须返回标准对象格式 "
-                                '{"facts":[{"fact":"忠实事实整理","evidence":[{"source_id":"原值",'
-                                '"source_name":"原文件名","speaker":"原说话人","quote":"逐字原话",'
-                                '"start_seconds":0,"end_seconds":1}]}]}。'
-                            ),
-                        },
-                    ]
-                )
-        else:
-            raise AssertionError("Semantic summary correction loop exited unexpectedly.")
+        summary = _request_with_retries(provider, request_summary)
+        summary = _canonicalize_semantic_evidence(summary, transcript)
+        summary = _validate_semantic_summary(summary, transcript)
     except APITimeoutError as exc:
         raise LLMAnalysisError(
             f"{provider} 访谈语义整理请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"
