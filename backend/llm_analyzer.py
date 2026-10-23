@@ -847,9 +847,11 @@ def _parse_semantic_summary(content: str) -> InterviewSemanticSummary:
             raise ValueError(
                 f"Semantic summary fact {fact_index + 1} must include summary or fact text."
             )
+        if isinstance(evidence_items, dict):
+            evidence_items = [evidence_items]
         if not isinstance(evidence_items, list):
             raise ValueError(
-                f"Semantic summary fact {fact_index + 1} must include an evidence array."
+                f"Semantic summary fact {fact_index + 1} must include evidence as an object or array."
             )
 
         normalized_evidence: list[dict[str, object]] = []
@@ -872,8 +874,14 @@ def _parse_semantic_summary(content: str) -> InterviewSemanticSummary:
                 "quote",
                 evidence.get("original_quote", evidence.get("text", "")),
             )
-            start = evidence.get("start", evidence.get("start_time"))
-            end = evidence.get("end", evidence.get("end_time"))
+            start = evidence.get(
+                "start",
+                evidence.get("start_seconds", evidence.get("start_time")),
+            )
+            end = evidence.get(
+                "end",
+                evidence.get("end_seconds", evidence.get("end_time")),
+            )
             evidence["start"] = _semantic_timestamp_seconds(
                 start,
                 f"{fact_index + 1}.{evidence_index + 1}.start",

@@ -1651,6 +1651,53 @@ def test_semantic_summary_accepts_qwen_fact_list_and_timestamp_fields(
     assert summary.facts[0].evidence[0].source_name == "interview.wav"
 
 
+def test_semantic_summary_accepts_single_evidence_object_with_seconds_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", _REAL_SUMMARIZER)
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:11-00:00:20] A: 公司会保存每月对账记录"
+    )
+    response = {
+        "facts": [
+            {
+                "fact": "公司会保存每月对账记录。",
+                "evidence": {
+                    "source_id": "recording-1",
+                    "file_name": "interview.wav",
+                    "speaker": "A",
+                    "quote": "公司会保存每月对账记录",
+                    "start_seconds": 11,
+                    "end_seconds": 20,
+                },
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: _FakeCompletionStream(
+                        llm_analyzer.json.dumps(response, ensure_ascii=False)
+                    )
+                )
+            )
+        ),
+    )
+
+    summary = llm_analyzer._summarize_transcript_chunk(transcript)
+
+    assert len(summary.facts) == 1
+    assert len(summary.facts[0].evidence) == 1
+    assert summary.facts[0].evidence[0].start == 11
+    assert summary.facts[0].evidence[0].end == 20
+
+
 def test_semantic_summary_rejects_invalid_root_and_timestamp_shapes() -> None:
     with pytest.raises(ValueError, match="JSON object with a facts array"):
         llm_analyzer._parse_semantic_summary('{"summary":"not a facts array"}')
