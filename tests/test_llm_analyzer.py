@@ -1696,6 +1696,65 @@ def test_semantic_summary_accepts_single_evidence_object_with_seconds_fields(
     assert summary.facts[0].evidence[0].end == 20
 
 
+def test_semantic_summary_realigns_verified_quote_to_original_transcript_timing() -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:01:28-00:01:31] A: 市场监督部门会来检查相关记录。"
+    )
+    summary = InterviewSemanticSummary(
+        facts=[
+            InterviewFact(
+                summary="市场监督部门会检查相关记录。",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        source_name="incorrect-name.wav",
+                        start=85,
+                        end=91,
+                        speaker="Unknown",
+                        quote="“市场监督部门会来检查相关记录”",
+                    )
+                ],
+            )
+        ]
+    )
+
+    canonical = llm_analyzer._canonicalize_semantic_evidence(summary, transcript)
+    validated = llm_analyzer._validate_semantic_summary(canonical, transcript)
+    evidence = validated.facts[0].evidence[0]
+
+    assert evidence.source_name == "interview.wav"
+    assert evidence.speaker == "A"
+    assert evidence.start == 88
+    assert evidence.end == 91
+    assert evidence.quote == "市场监督部门会来检查相关记录"
+
+
+def test_semantic_summary_rejects_quote_that_cannot_be_found_in_source() -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    summary = InterviewSemanticSummary(
+        facts=[
+            InterviewFact(
+                summary="每月完成审批。",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        start=1,
+                        end=5,
+                        quote="每周完成审批",
+                    )
+                ],
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="quote does not match the original transcript"):
+        llm_analyzer._canonicalize_semantic_evidence(summary, transcript)
+
+
 def test_openai_compatible_summary_uses_normalizer_not_sdk_schema_parser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

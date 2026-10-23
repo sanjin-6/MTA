@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections import Counter
 from collections.abc import Callable
@@ -15,6 +16,8 @@ from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError
 from pydantic import ValidationError
 
 from backend.schemas import (
+    EvidenceReference,
+    InterviewFact,
     InterviewSemanticSummary,
     RCMObjective,
     RCMRootAnalysis,
@@ -77,7 +80,11 @@ class _EvidenceValidationError(LLMAnalysisError):
         self.prefix = prefix
         self.problems = problems
         identifiers = ", ".join(sorted(problems))
-        super().__init__(prefix + identifiers)
+        details = "; ".join(
+            f"{identifier}: {', '.join(dict.fromkeys(messages))}"
+            for identifier, messages in sorted(problems.items())
+        )
+        super().__init__(prefix + identifiers + (f" ({details})" if details else ""))
 
 
 def _request_error_message(provider: str, status_code: int) -> str:
@@ -457,6 +464,99 @@ def validate_analysis_evidence(
 
 def _normalize_evidence_text(value: str) -> str:
     return re.sub(r"\s+", "", value).casefold()
+
+
+def _normalize_quote_for_alignment(value: str) -> tuple[str, list[int]]:
+    normalized: list[str] = []
+    positions: list[int] = []
+    for index, character in enumerate(value):
+        if character.isspace() or unicodedata.category(character).startswith(("P", "S")):
+            continue
+        normalized.append(character.casefold())
+        positions.append(index)
+    return "".join(normalized), positions
+
+
+def _canonicalize_semantic_evidence(
+    summary: InterviewSemanticSummary,
+    transcript: str,
+) -> InterviewSemanticSummary:
+    transcript_lines: dict[str, list[tuple[float, float, str, str]]] = {}
+    for line in transcript.splitlines():
+        match = _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
+        if not match:
+            continue
+        values = match.groupdict()
+        start = _timestamp_seconds(
+            values["start"],
+            values["start_minute"],
+            values["start_second"],
+        )
+        end = _timestamp_seconds(
+            values["end"],
+            values["end_minute"],
+            values["end_second"],
+        )
+        transcript_lines.setdefault(values["source_id"], []).append(
+            (start, end, values["speaker"].strip(), values["text"])
+        )
+    source_names = {
+        source_id: source_name
+        for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript)
+    }
+
+    canonical_facts: list[InterviewFact] = []
+    for fact in summary.facts:
+        canonical_evidence: list[EvidenceReference] = []
+        for evidence in fact.evidence:
+            requested_quote, _ = _normalize_quote_for_alignment(evidence.quote)
+            if len(requested_quote) < 2:
+                raise ValueError(
+                    "Semantic summary evidence quote is too short to verify reliably."
+                )
+            matching_lines: list[
+                tuple[float, float, str, str, int, int]
+            ] = []
+            for start, end, speaker, text in transcript_lines.get(
+                evidence.source_id, []
+            ):
+                normalized_text, positions = _normalize_quote_for_alignment(text)
+                quote_offset = normalized_text.find(requested_quote)
+                if quote_offset < 0:
+                    continue
+                original_start = positions[quote_offset]
+                original_end = positions[quote_offset + len(requested_quote) - 1] + 1
+                matching_lines.append(
+                    (start, end, speaker, text, original_start, original_end)
+                )
+            if not matching_lines:
+                raise ValueError(
+                    "Semantic summary quote does not match the original transcript "
+                    f"for source_id {evidence.source_id}."
+                )
+            matching_lines.sort(
+                key=lambda item: (
+                    0
+                    if item[0] <= evidence.end and item[1] >= evidence.start
+                    else 1,
+                    abs((item[0] + item[1]) / 2 - (evidence.start + evidence.end) / 2),
+                )
+            )
+            start, end, speaker, text, quote_start, quote_end = matching_lines[0]
+            canonical_evidence.append(
+                EvidenceReference(
+                    source_id=evidence.source_id,
+                    source_name=source_names.get(evidence.source_id, ""),
+                    start=start,
+                    end=end,
+                    speaker=speaker,
+                    quote=text[quote_start:quote_end],
+                )
+            )
+        canonical_facts.append(
+            InterviewFact(summary=fact.summary, evidence=canonical_evidence)
+        )
+    return InterviewSemanticSummary(facts=canonical_facts)
 
 
 def _analysis_fingerprint(
@@ -963,6 +1063,7 @@ def _summarize_transcript_chunk(
 
     try:
         summary = _request_with_retries(provider, request_summary)
+        summary = _canonicalize_semantic_evidence(summary, transcript)
         summary = _validate_semantic_summary(summary, transcript)
     except APITimeoutError as exc:
         raise LLMAnalysisError(
