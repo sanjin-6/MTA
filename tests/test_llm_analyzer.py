@@ -456,6 +456,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert "每个有状态结论或证据不足的目标必须附" in captured["messages"][1]["content"]
     assert "原始逐字稿是唯一审计证据" in captured["messages"][0]["content"]
     assert "is_ai_inferred=true" in captured["messages"][0]["content"]
+    assert "conclusion_status 字段绝对不允许输出数字" in captured["messages"][0]["content"]
 
 
 def test_qwen_stream_api_error_is_retried_and_diagnostics_are_logged(
@@ -1497,6 +1498,153 @@ def test_validates_diagnosis_branches_and_quote_snippets() -> None:
     assert _validate_analysis(
         RCMRootAnalysis(results=[unmentioned]), [objective], transcript
     ).results[0].source_quote_snippets == []
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "expected_status"),
+    [
+        (0, "deficient"),
+        (1, "effective"),
+        (2, None),
+        ("0", "deficient"),
+        ("1", "effective"),
+        ("2", None),
+    ],
+)
+def test_rcm_response_parses_legacy_numeric_conclusion_status(
+    raw_status: int | str,
+    expected_status: str | None,
+) -> None:
+    payload = _result("1").model_dump(mode="json")
+    payload.update(
+        {
+            "conclusion_status": raw_status,
+            "source_quote_snippets": ["审批已完成"],
+            "evidence": [
+                {
+                    "source_id": "recording-1",
+                    "source_name": "interview.wav",
+                    "start": 1,
+                    "end": 5,
+                    "speaker": "A",
+                    "quote": "审批已完成",
+                }
+            ],
+        }
+    )
+    if expected_status == "deficient":
+        payload.update(
+            {
+                "defects_identified": "审批控制未执行。",
+                "deficiency": "审批控制未执行。",
+            }
+        )
+
+    parsed = RCMRootAnalysis.model_validate_json(
+        llm_analyzer.json.dumps({"results": [payload]}, ensure_ascii=False)
+    )
+    result = parsed.results[0]
+
+    assert result.conclusion_status == expected_status
+    if raw_status in (2, "2"):
+        assert result.is_insufficient_evidence is False
+        assert result.source_quote_snippets == []
+        assert result.evidence == []
+        assert result.current_control_activities == ""
+    elif expected_status == "deficient":
+        assert result.is_deficiency is True
+
+
+def test_rcm_response_treats_unknown_status_as_insufficient_with_verified_quotes() -> None:
+    payload = _result("1").model_dump(mode="json")
+    payload.update(
+        {
+            "conclusion_status": "unknown",
+            "is_ai_inferred": True,
+            "is_deficiency": True,
+            "defects_identified": "未经证实的缺陷",
+            "source_quote_snippets": [],
+            "evidence": [
+                {
+                    "source_id": "recording-1",
+                    "source_name": "interview.wav",
+                    "start": 1,
+                    "end": 5,
+                    "speaker": "A",
+                    "quote": "审批情况不清楚",
+                }
+            ],
+        }
+    )
+
+    parsed = RCMRootAnalysis.model_validate_json(
+        llm_analyzer.json.dumps({"results": [payload]}, ensure_ascii=False)
+    )
+    result = _validate_analysis(
+        parsed,
+        [_objective("1")],
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 审批情况不清楚",
+    ).results[0]
+
+    assert result.conclusion_status is None
+    assert result.is_insufficient_evidence is True
+    assert result.is_ai_inferred is False
+    assert result.is_deficiency is False
+    assert result.defects_identified is None
+    assert result.source_quote_snippets == ["审批情况不清楚"]
+
+
+def test_qwen_analysis_continues_when_response_uses_legacy_numeric_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objective = _objective("1")
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每笔付款均由主管事前审批"
+    )
+    result = _result("1").model_dump(mode="json")
+    result.update(
+        {
+            "control_objective": objective.control_objective,
+            "conclusion_status": 1,
+            "source_quote_snippets": ["每笔付款均由主管事前审批"],
+            "current_control_activities": "主管事前审批每笔付款",
+            "control_frequency": "每笔",
+            "walkthrough_document": "付款前由主管审批",
+            "reference": "00:00:01-00:00:05",
+            "evidence": [
+                {
+                    "source_id": "recording-1",
+                    "source_name": "interview.wav",
+                    "start": 1,
+                    "end": 5,
+                    "speaker": "A",
+                    "quote": "每笔付款均由主管事前审批",
+                }
+            ],
+        }
+    )
+    response = llm_analyzer.json.dumps({"results": [result]}, ensure_ascii=False)
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: _FakeCompletionStream(response)
+                )
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([objective], transcript)
+
+    assert analysis.results[0].conclusion_status == "effective"
+    assert analysis.results[0].control_objective == objective.control_objective
+    assert analysis.results[0].evidence[0].quote == "每笔付款均由主管事前审批"
 
 
 def test_validation_uses_rcm_control_objective_instead_of_model_rewording() -> None:

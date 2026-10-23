@@ -98,6 +98,115 @@ class RCMRowAnalysis(RCMDiagnosisItem):
         description="Server-generated evidence validation warning; leave empty in model output",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_conclusion_status(cls, value: object) -> object:
+        if not isinstance(value, dict) or "conclusion_status" not in value:
+            return value
+
+        normalized = dict(value)
+        raw_status = normalized["conclusion_status"]
+        if isinstance(raw_status, str):
+            status_text = raw_status.strip().casefold()
+        else:
+            status_text = ""
+
+        status_mapping = {
+            "effective": "effective",
+            "deficient": "deficient",
+            "0": "deficient",
+            "1": "effective",
+            "2": None,
+        }
+        if type(raw_status) is int:
+            status_text = str(raw_status)
+        elif isinstance(raw_status, float) and raw_status.is_integer():
+            status_text = str(int(raw_status))
+        elif raw_status is None:
+            normalized["conclusion_status"] = None
+            return normalized
+        elif not isinstance(raw_status, str):
+            status_text = ""
+
+        if status_text in status_mapping:
+            mapped_status = status_mapping[status_text]
+            normalized["conclusion_status"] = mapped_status
+            if mapped_status == "deficient":
+                normalized["is_deficiency"] = True
+            elif mapped_status == "effective":
+                normalized.update(
+                    {
+                        "is_deficiency": False,
+                        "defects_identified": None,
+                        "deficiency": "",
+                    }
+                )
+            if status_text == "2":
+                return cls._clear_unmentioned_diagnosis(normalized)
+            return normalized
+        normalized["conclusion_status"] = None
+
+        evidence = normalized.get("evidence")
+        snippets = normalized.get("source_quote_snippets")
+        quote_snippets = (
+            [snippet for snippet in snippets if isinstance(snippet, str) and snippet.strip()]
+            if isinstance(snippets, list)
+            else []
+        )
+        evidence_quotes = (
+            [
+                item.get("quote", "").strip()
+                for item in evidence
+                if isinstance(item, dict)
+                and isinstance(item.get("quote"), str)
+                and item["quote"].strip()
+            ]
+            if isinstance(evidence, list)
+            else []
+        )
+        quote_snippets = quote_snippets or evidence_quotes
+        if not quote_snippets:
+            return cls._clear_unmentioned_diagnosis(normalized)
+
+        normalized.update(
+            {
+                "conclusion_status": None,
+                "is_ai_inferred": False,
+                "is_insufficient_evidence": True,
+                "source_quote_snippets": quote_snippets,
+                "defects_identified": None,
+                "control_gap": "",
+                "deficiency": "",
+                "is_deficiency": False,
+                "updated_status": "",
+                "change_type": "",
+            }
+        )
+        return normalized
+
+    @staticmethod
+    def _clear_unmentioned_diagnosis(value: dict[str, object]) -> dict[str, object]:
+        value.update(
+            {
+                "conclusion_status": None,
+                "is_ai_inferred": False,
+                "is_insufficient_evidence": False,
+                "source_quote_snippets": [],
+                "defects_identified": None,
+                "current_control_activities": "",
+                "control_frequency": "",
+                "walkthrough_document": "",
+                "control_gap": "",
+                "deficiency": "",
+                "is_deficiency": False,
+                "updated_status": "",
+                "change_type": "",
+                "reference": "",
+                "evidence": [],
+            }
+        )
+        return value
+
     @model_validator(mode="after")
     def fill_rcm_id(self) -> "RCMRowAnalysis":
         if not self.rcm_id:
