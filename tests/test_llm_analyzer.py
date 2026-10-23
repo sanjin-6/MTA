@@ -1661,21 +1661,19 @@ def test_semantic_summary_accepts_single_evidence_object_with_seconds_fields(
         "[source_id=recording-1; file=interview.wav] "
         "[00:00:11-00:00:20] A: 公司会保存每月对账记录"
     )
-    response = {
-        "facts": [
-            {
-                "fact": "公司会保存每月对账记录。",
-                "evidence": {
-                    "source_id": "recording-1",
-                    "file_name": "interview.wav",
-                    "speaker": "A",
-                    "quote": "公司会保存每月对账记录",
-                    "start_seconds": 11,
-                    "end_seconds": 20,
-                },
-            }
-        ]
-    }
+    response = [
+        {
+            "fact": "公司会保存每月对账记录。",
+            "evidence": {
+                "source_id": "recording-1",
+                "file_name": "interview.wav",
+                "speaker": "A",
+                "quote": "公司会保存每月对账记录",
+                "start_seconds": 11,
+                "end_seconds": 20,
+            },
+        }
+    ]
     monkeypatch.setattr(
         llm_analyzer,
         "OpenAI",
@@ -1696,6 +1694,56 @@ def test_semantic_summary_accepts_single_evidence_object_with_seconds_fields(
     assert len(summary.facts[0].evidence) == 1
     assert summary.facts[0].evidence[0].start == 11
     assert summary.facts[0].evidence[0].end == 20
+
+
+def test_openai_compatible_summary_uses_normalizer_not_sdk_schema_parser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", _REAL_SUMMARIZER)
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:11-00:00:20] A: 公司会保存每月对账记录"
+    )
+    response_content = llm_analyzer.json.dumps(
+        [
+            {
+                "fact": "公司会保存每月对账记录。",
+                "evidence": {
+                    "source_id": "recording-1",
+                    "file_name": "interview.wav",
+                    "speaker": "A",
+                    "quote": "公司会保存每月对账记录",
+                    "start_seconds": 11,
+                    "end_seconds": 20,
+                },
+            }
+        ],
+        ensure_ascii=False,
+    )
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                message=SimpleNamespace(content=response_content)
+                            )
+                        ]
+                    )
+                )
+            )
+        ),
+    )
+
+    summary = llm_analyzer._summarize_transcript_chunk(transcript)
+
+    assert summary.facts[0].summary == "公司会保存每月对账记录。"
+    assert summary.facts[0].evidence[0].start == 11
 
 
 def test_semantic_summary_rejects_invalid_root_and_timestamp_shapes() -> None:

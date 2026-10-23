@@ -752,7 +752,7 @@ _SEMANTIC_SUMMARY_INSTRUCTION = (
 
 def _summary_fingerprint(transcript: str) -> str:
     return hashlib.sha256(
-        ("semantic-summary-v1\0" + transcript).encode("utf-8")
+        ("semantic-summary-v2\0" + transcript).encode("utf-8")
     ).hexdigest()
 
 
@@ -938,34 +938,28 @@ def _summarize_transcript_chunk(
 
     def request_summary() -> InterviewSemanticSummary:
         with _LLM_REQUEST_SEMAPHORE:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                stream=provider == "qwen",
+            )
             if provider == "qwen":
-                response_stream = client.chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    stream=True,
-                )
                 content_parts: list[str] = []
-                with response_stream as stream:
+                with response as stream:
                     for chunk in stream:
                         if chunk.choices:
                             content = chunk.choices[0].delta.content
                             if content:
                                 content_parts.append(content)
                 content = "".join(content_parts)
-                if not content:
-                    raise LLMAnalysisError("Qwen 未返回访谈语义整理结果。")
-                return _parse_semantic_summary(content)
-
-            response = client.beta.chat.completions.parse(
-                model=model,
-                messages=messages,
-                response_format=InterviewSemanticSummary,
-            )
-            summary = response.choices[0].message.parsed
-            if summary is None:
-                raise LLMAnalysisError("模型未返回结构化的访谈语义整理结果。")
-            return summary
+            else:
+                content = response.choices[0].message.content or ""
+            if not content:
+                raise LLMAnalysisError(
+                    f"{provider} 未返回访谈语义整理结果。"
+                )
+            return _parse_semantic_summary(content)
 
     try:
         summary = _request_with_retries(provider, request_summary)
