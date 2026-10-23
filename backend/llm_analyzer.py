@@ -1036,7 +1036,10 @@ def _summarize_transcript_chunk(
         },
     ]
 
+    last_response_content = ""
+
     def request_summary() -> InterviewSemanticSummary:
+        nonlocal last_response_content
         with _LLM_REQUEST_SEMAPHORE:
             response = client.chat.completions.create(
                 model=model,
@@ -1059,12 +1062,46 @@ def _summarize_transcript_chunk(
                 raise LLMAnalysisError(
                     f"{provider} 未返回访谈语义整理结果。"
                 )
+            last_response_content = content
             return _parse_semantic_summary(content)
 
     try:
-        summary = _request_with_retries(provider, request_summary)
-        summary = _canonicalize_semantic_evidence(summary, transcript)
-        summary = _validate_semantic_summary(summary, transcript)
+        for attempt in range(2):
+            summary = _request_with_retries(provider, request_summary)
+            try:
+                summary = _canonicalize_semantic_evidence(summary, transcript)
+                summary = _validate_semantic_summary(summary, transcript)
+                break
+            except (ValueError, ValidationError, _EvidenceValidationError) as exc:
+                if attempt == 1:
+                    raise
+                logger.warning(
+                    "%s semantic summary evidence validation failed; requesting "
+                    "one correction (%s).",
+                    provider,
+                    type(exc).__name__,
+                )
+                messages.extend(
+                    [
+                        {"role": "assistant", "content": last_response_content},
+                        {
+                            "role": "user",
+                            "content": (
+                                "上一版语义整理未通过原文证据校验："
+                                f"{exc}\n请重新核对下方原始逐字稿并修正后重答。"
+                                "每个 fact 的 evidence.quote 必须逐字复制其 source_id 对应原文中的连续片段，"
+                                "不能概述、改写、合并或补全；start_seconds/end_seconds 必须使用该原文行的"
+                                "实际时间范围。source_id 必须与原文完全一致。无法找到直接原文证据的事实"
+                                "请从 facts 删除，不要编造。仍须返回标准对象格式 "
+                                '{"facts":[{"fact":"忠实事实整理","evidence":[{"source_id":"原值",'
+                                '"source_name":"原文件名","speaker":"原说话人","quote":"逐字原话",'
+                                '"start_seconds":0,"end_seconds":1}]}]}。'
+                            ),
+                        },
+                    ]
+                )
+        else:
+            raise AssertionError("Semantic summary correction loop exited unexpectedly.")
     except APITimeoutError as exc:
         raise LLMAnalysisError(
             f"{provider} 访谈语义整理请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"

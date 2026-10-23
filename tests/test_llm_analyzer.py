@@ -1603,6 +1603,70 @@ def test_semantic_summary_requires_verifiable_original_evidence(
         llm_analyzer._summarize_transcript_chunk(transcript)
 
 
+def test_semantic_summary_retries_once_when_quote_does_not_match_transcript(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_summarize_transcript_chunk", _REAL_SUMMARIZER)
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] A: 每月完成审批"
+    )
+    responses = [
+        [
+            {
+                "fact": "受访者表示每月完成审批。",
+                "evidence": {
+                    "source_id": "recording-1",
+                    "file_name": "interview.wav",
+                    "speaker": "A",
+                    "quote": "每周完成审批",
+                    "start_seconds": 1,
+                    "end_seconds": 5,
+                },
+            }
+        ],
+        [
+            {
+                "fact": "受访者表示每月完成审批。",
+                "evidence": {
+                    "source_id": "recording-1",
+                    "file_name": "interview.wav",
+                    "speaker": "A",
+                    "quote": "每月完成审批",
+                    "start_seconds": 1,
+                    "end_seconds": 5,
+                },
+            }
+        ],
+    ]
+    requests: list[list[dict[str, str]]] = []
+
+    def create_completion(**kwargs: object) -> object:
+        requests.append(kwargs["messages"])
+        response = responses[len(requests) - 1]
+        return _FakeCompletionStream(
+            llm_analyzer.json.dumps(response, ensure_ascii=False)
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    summary = llm_analyzer._summarize_transcript_chunk(transcript)
+
+    assert len(requests) == 2
+    assert "未通过原文证据校验" in requests[1][-1]["content"]
+    assert summary.facts[0].evidence[0].quote == "每月完成审批"
+
+
 def test_semantic_summary_accepts_qwen_fact_list_and_timestamp_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
