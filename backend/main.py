@@ -80,7 +80,14 @@ class _RCMAnalysisJob:
 
 _rcm_analysis_jobs: dict[str, _RCMAnalysisJob] = {}
 _rcm_analysis_tasks: dict[str, asyncio.Task[None]] = {}
-_asr_semaphore = asyncio.Semaphore(1)
+def _positive_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    return default
+
+
+_asr_semaphore = asyncio.Semaphore(_positive_env_int("ASR_CONCURRENCY", 3))
 
 
 def _publish_job_event(job_id: str, response: TranscriptionJobResponse) -> None:

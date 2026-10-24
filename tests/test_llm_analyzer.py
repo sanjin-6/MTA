@@ -31,6 +31,7 @@ _REAL_SUMMARIZER = llm_analyzer._summarize_transcript_chunk
 @pytest.fixture(autouse=True)
 def clear_analysis_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     llm_analyzer._clear_analysis_cache()
+    monkeypatch.setattr(llm_analyzer, "SEMANTIC_SUMMARY_MIN_CHARS", 0)
     monkeypatch.setattr(
         llm_analyzer,
         "_summarize_transcript_chunk",
@@ -1088,7 +1089,7 @@ def test_many_objectives_are_split_into_batches(
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
-    assert llm_analyzer.OBJECTIVES_PER_ANALYSIS_REQUEST == 2
+    assert llm_analyzer.OBJECTIVES_PER_ANALYSIS_REQUEST == 4
     objectives = [
         RCMObjective(
             objective_no=str(index),
@@ -1125,7 +1126,7 @@ def test_many_objectives_are_split_into_batches(
 
     analysis = analyze_rcm(objectives, "一段短访谈")
 
-    assert sorted(request_batches) == [["0", "1"], ["2", "3"], ["4"]]
+    assert sorted(request_batches) == [["0", "1", "2", "3"], ["4"]]
     assert [result.objective_no for result in analysis.results] == [
         objective.objective_no for objective in objectives
     ]
@@ -1143,7 +1144,9 @@ def test_rcm_batches_run_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
             key_procedure="",
             worksheet_row=index + 1,
         )
-        for index in range(4)
+        for index in range(
+            llm_analyzer.OBJECTIVES_PER_ANALYSIS_REQUEST * 2
+        )
     ]
     barrier = threading.Barrier(2)
 
@@ -1353,7 +1356,8 @@ def test_build_analysis_prompt_uses_first_pass_mode_without_history() -> None:
     assert "is_insufficient_evidence=true" in prompt
     assert "source_quote_snippets=[]" in prompt
     assert "完全未提及" in prompt
-    assert prompt.rstrip().endswith("摘要仅辅助理解，不是证据。")
+    assert "摘要仅辅助理解，不是证据。" in prompt
+    assert prompt.rstrip().endswith("以被审计人陈述的事实为准。")
 
 
 def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript() -> None:
@@ -2200,6 +2204,7 @@ def test_semantic_summary_rejects_invalid_root_and_discards_invalid_timestamps()
 def test_each_transcript_chunk_is_summarized_once_and_reused_across_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(llm_analyzer, "OBJECTIVES_PER_ANALYSIS_REQUEST", 2)
     transcript = (
         "[source_id=recording-1; file=interview.wav] "
         "[00:00:01-00:00:05] A: 每月完成审批"

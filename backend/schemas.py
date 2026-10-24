@@ -47,6 +47,10 @@ class EvidenceReference(BaseModel):
 class InterviewFact(BaseModel):
     summary: str = Field(min_length=1)
     evidence: list[EvidenceReference] = Field(min_length=1)
+    risk: bool = Field(
+        default=False,
+        description="Whether this fact indicates an unexecuted, absent, or risky control.",
+    )
 
 
 class InterviewSemanticSummary(BaseModel):

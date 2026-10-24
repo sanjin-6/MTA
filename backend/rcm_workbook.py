@@ -34,6 +34,20 @@ def _normalize_header(value: object) -> str:
     return re.sub(r"[\W_]+", "", str(value or "").casefold())
 
 
+_IDENTIFIER_PATTERN = re.compile(
+    r"^\s*(?P<identifier>"
+    r"(?:[A-Za-z]{1,6}[._\-])?"
+    r"\d{1,4}(?:[._\-]\d{1,4})*"
+    r"(?:[._\-][A-Za-z])?"
+    r")(?=[\s)\]）。、,，:：;\-—.．]|$)"
+)
+_CHINESE_NUMERAL_IDENTIFIER_PATTERN = re.compile(
+    r"^\s*(?P<identifier>"
+    r"[一二三四五六七八九十百零〇壹貳參肆伍陸柒捌玖拾]{1,8}"
+    r")(?=[\s、。．)\]）:：\-—]|$)"
+)
+
+
 def _objective_identifier(value: object) -> str:
     if isinstance(value, bool) or value is None:
         return ""
@@ -43,11 +57,13 @@ def _objective_identifier(value: object) -> str:
         return str(int(value))
 
     text = str(value).strip()
-    match = re.match(
-        r"^\s*((?:[A-Za-z]{1,10}[-_])?\d+(?:\.\d+)*)(?=\s|[).:\-]|$)",
-        text,
-    )
-    return match.group(1) if match else text
+    if not text:
+        return ""
+    for pattern in (_IDENTIFIER_PATTERN, _CHINESE_NUMERAL_IDENTIFIER_PATTERN):
+        match = pattern.match(text)
+        if match:
+            return match.group("identifier")
+    return text
 
 
 def _find_layout(workbook: Workbook) -> _RCMLayout:

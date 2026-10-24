@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from difflib import SequenceMatcher
 from typing import Literal, TypeVar
 
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
@@ -48,10 +49,29 @@ LLM_STREAM_RETRY_ATTEMPTS = 2
 LLM_STREAM_RETRY_BASE_DELAY_SECONDS = 1
 TRANSCRIPT_CHUNK_MAX_CHARS = 3000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
-OBJECTIVES_PER_ANALYSIS_REQUEST = 2
+OBJECTIVES_PER_ANALYSIS_REQUEST = 4
 RCM_ANALYSIS_CONCURRENCY = 4
 RCM_ANALYSIS_CACHE_SIZE = 2048
-_LLM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(RCM_ANALYSIS_CONCURRENCY)
+EVIDENCE_FUZZY_MATCH_RATIO = 0.9
+EVIDENCE_FUZZY_ANCHOR_CHARS = 4
+EVIDENCE_FUZZY_MATCH_MIN_CHARS = 6
+SEMANTIC_SUMMARY_MIN_CHARS = 800
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if raw.isdigit() and int(raw) >= minimum:
+        return int(raw)
+    return default
+
+
+def _llm_timeout_seconds() -> int:
+    return _env_int("LLM_TIMEOUT_SECONDS", LLM_ANALYSIS_TIMEOUT_SECONDS)
+
+
+def _analysis_concurrency() -> int:
+    return _env_int("RCM_ANALYSIS_CONCURRENCY", RCM_ANALYSIS_CONCURRENCY)
+
+
+_LLM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(_analysis_concurrency())
 _ANALYSIS_CACHE: OrderedDict[str, RCMRowAnalysis] = OrderedDict()
 _ANALYSIS_CACHE_LOCK = threading.Lock()
 _SEMANTIC_SUMMARY_CACHE: OrderedDict[str, InterviewSemanticSummary] = OrderedDict()
@@ -132,11 +152,21 @@ def _stream_error_details(exc: APIError) -> tuple[str, str, str, str, str]:
     return code[:100], error_type[:100], param[:100], request_id[:120], message[:300]
 
 
+def _connection_retry_attempts() -> int:
+    return _env_int("LLM_CONNECTION_RETRY_ATTEMPTS", LLM_CONNECTION_RETRY_ATTEMPTS, minimum=0)
+
+
+def _stream_retry_attempts() -> int:
+    return _env_int("LLM_STREAM_RETRY_ATTEMPTS", LLM_STREAM_RETRY_ATTEMPTS, minimum=0)
+
+
 def _request_with_retries(
     provider: str,
     request: Callable[[], _RESPONSE_TYPE],
 ) -> _RESPONSE_TYPE:
-    max_attempts = max(LLM_CONNECTION_RETRY_ATTEMPTS, LLM_STREAM_RETRY_ATTEMPTS) + 1
+    connection_attempts = _connection_retry_attempts()
+    stream_attempts = _stream_retry_attempts()
+    max_attempts = max(connection_attempts, stream_attempts) + 1
     for attempt in range(max_attempts):
         try:
             return request()
@@ -144,7 +174,7 @@ def _request_with_retries(
             raise
         except APIStatusError as exc:
             retryable = exc.status_code in {408, 409, 429} or exc.status_code >= 500
-            if not retryable or attempt >= LLM_STREAM_RETRY_ATTEMPTS:
+            if not retryable or attempt >= stream_attempts:
                 raise
             delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
             logger.warning(
@@ -154,24 +184,24 @@ def _request_with_retries(
                 exc.status_code,
                 delay,
                 attempt + 1,
-                LLM_STREAM_RETRY_ATTEMPTS + 1,
+                stream_attempts + 1,
             )
             time.sleep(delay)
         except APIConnectionError as exc:
-            if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
+            if attempt >= connection_attempts:
                 raise
             delay = LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS * (2**attempt)
             logger.warning(
                 "%s analysis connection failed (attempt %d/%d); retrying in %d seconds (%s).",
                 provider,
                 attempt + 1,
-                LLM_CONNECTION_RETRY_ATTEMPTS + 1,
+                connection_attempts + 1,
                 delay,
                 type(exc).__name__,
             )
             time.sleep(delay)
         except APIError as exc:
-            if attempt >= LLM_STREAM_RETRY_ATTEMPTS:
+            if attempt >= stream_attempts:
                 raise
             delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
             code, error_type, param, request_id, _ = _stream_error_details(exc)
@@ -181,7 +211,7 @@ def _request_with_retries(
                 provider,
                 delay,
                 attempt + 1,
-                LLM_STREAM_RETRY_ATTEMPTS + 1,
+                stream_attempts + 1,
                 code or "unknown",
                 error_type or "unknown",
                 param or "unknown",
@@ -312,9 +342,8 @@ def _validate_analysis(
                 )
                 continue
             normalized_quote = _normalize_evidence_text(evidence.quote)
-            if not normalized_quote or not any(
-                normalized_quote in _normalize_evidence_text(text)
-                for text in matching_lines
+            if not normalized_quote or not _quote_matches_transcript(
+                evidence.quote, matching_lines
             ):
                 evidence_problems.setdefault(result.objective_no, []).append(
                     "quoted text does not match the transcript"
@@ -438,6 +467,14 @@ def _validate_analysis(
             result.is_deficiency = True
             result.deficiency = result.defects_identified or ""
             result.updated_status = "缺陷"
+            if not _has_meaningful_control_gap(result.control_gap):
+                # A deficient diagnosis already documents the divergence; reuse
+                # it so the workpaper never shows a defect without a control gap.
+                result.control_gap = (
+                    result.defects_identified
+                    or result.deficiency
+                    or result.control_gap
+                )
         elif result.conclusion_status == "effective":
             result.is_deficiency = False
             result.deficiency = ""
@@ -486,6 +523,79 @@ def _normalize_quote_for_alignment(value: str) -> tuple[str, list[int]]:
     return "".join(normalized), positions
 
 
+def _normalize_alignment_text(value: str) -> str:
+    normalized, _ = _normalize_quote_for_alignment(value)
+    return normalized
+
+
+_CONTROL_GAP_NONE_VALUES = {
+    "",
+    "无",
+    "無",
+    "无差距",
+    "無差距",
+    "无控制差距",
+    "未提及",
+    "未说明",
+    "n/a",
+    "na",
+    "none",
+    "nil",
+    "-",
+    "—",
+}
+
+
+def _has_meaningful_control_gap(value: str) -> bool:
+    return _normalize_alignment_text(value) not in _CONTROL_GAP_NONE_VALUES
+
+
+def _coverage_similarity(needle: str, haystack: str) -> float:
+    """Fraction of ``needle`` matched inside ``haystack`` without reordering.
+
+    Sliding-window ratios do not scale to long transcript lines, so this
+    measures how much of the quote is covered by contiguous match blocks. A
+    minimum-length anchor block is required so that quotes assembled from
+    scattered common characters cannot pass as verified原文.
+    """
+    if not needle or not haystack:
+        return 0.0
+    if needle in haystack:
+        return 1.0
+    matcher = SequenceMatcher(None, needle, haystack, autojunk=False)
+    blocks = [block for block in matcher.get_matching_blocks() if block.size]
+    if not blocks:
+        return 0.0
+    matched = sum(block.size for block in blocks)
+    longest = max(block.size for block in blocks)
+    slack = max(1, round(len(needle) * (1 - EVIDENCE_FUZZY_MATCH_RATIO)))
+    if matched < len(needle) - slack:
+        return matched / len(needle)
+    if longest < min(EVIDENCE_FUZZY_ANCHOR_CHARS, len(needle)):
+        return matched / len(needle) * 0.5
+    return matched / len(needle)
+
+
+def _quote_matches_transcript(quote: str, line_texts: list[str]) -> bool:
+    if not quote or not line_texts:
+        return False
+    normalized_quote = _normalize_alignment_text(quote)
+    if not normalized_quote:
+        return False
+    fuzzy_enabled = len(normalized_quote) >= EVIDENCE_FUZZY_MATCH_MIN_CHARS
+    for line_text in line_texts:
+        normalized_line = _normalize_alignment_text(line_text)
+        if not normalized_line:
+            continue
+        if normalized_quote in normalized_line:
+            return True
+        if fuzzy_enabled and _coverage_similarity(
+            normalized_quote, normalized_line
+        ) >= EVIDENCE_FUZZY_MATCH_RATIO:
+            return True
+    return False
+
+
 def _canonicalize_semantic_evidence(
     summary: InterviewSemanticSummary,
     transcript: str,
@@ -532,6 +642,17 @@ def _canonicalize_semantic_evidence(
                 normalized_text, positions = _normalize_quote_for_alignment(text)
                 quote_offset = normalized_text.find(requested_quote)
                 if quote_offset < 0:
+                    if len(requested_quote) < EVIDENCE_FUZZY_MATCH_MIN_CHARS or (
+                        _coverage_similarity(
+                            requested_quote, normalized_text
+                        )
+                        < EVIDENCE_FUZZY_MATCH_RATIO
+                    ):
+                        continue
+                    # The quote is verifiably derived from this line but noisy
+                    # ASR text prevented an exact alignment; keep the line so
+                    # the fact is not lost, quoting the original line text.
+                    matching_lines.append((start, end, speaker, text, 0, len(text)))
                     continue
                 original_start = positions[quote_offset]
                 original_end = positions[quote_offset + len(requested_quote) - 1] + 1
@@ -562,7 +683,11 @@ def _canonicalize_semantic_evidence(
             )
         if canonical_evidence:
             canonical_facts.append(
-                InterviewFact(summary=fact.summary, evidence=canonical_evidence)
+                InterviewFact(
+                    summary=fact.summary,
+                    evidence=canonical_evidence,
+                    risk=fact.risk,
+                )
             )
     if discarded_evidence_count:
         logger.warning(
@@ -585,7 +710,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v7",
+        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v8",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -773,10 +898,13 @@ _DIAGNOSIS_AND_INFERENCE_RULES = (
     "is_insufficient_evidence=false，is_ai_inferred=false，source_quote_snippets=[]，evidence=[]；"
     "所有新归类字段留空，不得无中生有地推断风险或合规。"
     "4. 有效/缺陷结论：effective 或 deficient 必须有与该目标相关的原始录音 evidence 和"
-    "source_quote_snippets；deficient 必须填写 defects_identified。status、is_deficiency、"
-    "updated_status、deficiency、defects_identified 必须互相一致。"
+    "source_quote_snippets；deficient 必须填写 defects_identified 及 control_gap（对照控制目标列出差距）；"
+    "status、is_deficiency、updated_status、deficiency、defects_identified、control_gap 必须互相一致。"
     "source_quote_snippets 中每段原话必须能在相应 evidence.quote 及原始逐字稿中找到；"
     "摘要仅辅助理解，不是证据。"
+    "5. 说话人角色与证据归属：提问方（通常为审计人员）提出的问题或引导性陈述不能作为控制活动执行证据；"
+    "被审计对象陈述事实才是控制执行证据。每条 evidence.speaker 应使用逐字稿原始标签（名称/编号）；"
+    "判断是否履行控制活动时，以被审计人陈述的事实为准。"
 )
 
 _ANALYSIS_SYSTEM_INSTRUCTION = (
@@ -790,6 +918,24 @@ _ANALYSIS_SYSTEM_INSTRUCTION = (
     "is_ai_inferred=true；原文含糊到无法合理判断时留空状态并标记证据不足；"
     "完全未提及不得推断。"
 )
+
+
+def _speaker_roster(transcript: str) -> str:
+    counters: dict[str, int] = {}
+    for line in transcript.splitlines():
+        match = _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
+        if not match:
+            continue
+        speaker = match.group("speaker").strip()
+        if not speaker:
+            continue
+        counters[speaker] = counters.get(speaker, 0) + 1
+    if len(counters) < 2:
+        return ""
+    ordered = sorted(counters.items(), key=lambda item: (-item[1], item[0]))
+    return "\n".join(
+        f"- {speaker}: {count} 条发言" for speaker, count in ordered
+    )
 
 
 def _build_analysis_prompt(
@@ -842,6 +988,18 @@ def _build_analysis_prompt(
     ]
     if has_history:
         parts.append(f"<historical_rcm>\n{historical_rcm}\n</historical_rcm>")
+    roster = _speaker_roster(transcript)
+    if roster:
+        parts.append(
+            "<speaker_roster>\n"
+            + roster
+            + "\n</speaker_roster>"
+        )
+        parts.append(
+            "上表是本片段中出现的说话人清单及其发言条数。请在判断控制活动是否实际执行时，"
+            "区分提问方（通常为审计人员）与被审计对象：提问方的问题、假设或引导语不得作为控制执行证据，"
+            "被审计对象对实际做法的陈述才是证据。evidence.speaker 请使用清单中的原始标注。"
+        )
     if semantic_summary and semantic_summary.facts:
         parts.append(
             "<interview_semantic_summary>\n"
@@ -873,18 +1031,19 @@ _SEMANTIC_SUMMARY_INSTRUCTION = (
     "每项事实附原始 evidence：source_id、source_name、speaker、quote、start/end 秒数。"
     "quote 必须是单一逐字稿行中的原文片段，start/end 必须落在该行的原始时间范围内；"
     "不得改写、拼接不同录音或编造时间戳。无法找到逐字原文时不要输出该事实。"
-    "evidence 用于让后续 RCM 判断回查原文；摘要自身不是审计证据。若片段没有可整理的相关事实，"
-    "facts 返回空数组。只返回 JSON 对象，顶层格式必须为 "
+    "evidence 用于让后续 RCM 判断回查原文；摘要自身不是审计证据。"
+    "当事实涉及未执行、缺失、计划中、暂缓、例外、否定或不确定执行情况时，设置 risk=true。"
+    "若片段没有可整理的相关事实，facts 返回空数组。只返回 JSON 对象，顶层格式必须为 "
     '{"facts":[{"summary":"事实概述","evidence":[{"source_id":"原始 source_id",'
     '"source_name":"原始文件名","speaker":"说话人","quote":"逐字稿原文",'
-    '"start":1.0,"end":5.0}]}]}，不得将数组直接作为 JSON 顶层。'
+    '"start":1.0,"end":5.0}],"risk":false}]}，不得将数组直接作为 JSON 顶层。'
     "start 和 end 必须使用与逐字稿一致的秒数数值。不要 Markdown 或其他说明。"
 )
 
 
 def _summary_fingerprint(transcript: str) -> str:
     return hashlib.sha256(
-        ("semantic-summary-v4\0" + transcript).encode("utf-8")
+        ("semantic-summary-v5\0" + transcript).encode("utf-8")
     ).hexdigest()
 
 
@@ -1030,10 +1189,12 @@ def _parse_semantic_summary(content: str) -> InterviewSemanticSummary:
             except (ValueError, ValidationError):
                 discarded_evidence_count += 1
         if normalized_evidence:
+            risk_value = fact.get("risk", fact.get("is_risk", False))
             normalized_facts.append(
                 {
                     "summary": summary_text,
                     "evidence": normalized_evidence,
+                    "risk": risk_value if isinstance(risk_value, bool) else False,
                 }
             )
         else:
@@ -1062,9 +1223,10 @@ def _summarize_transcript_chunk(
     client_options: dict[str, str] = {"api_key": api_key}
     if base_url:
         client_options["base_url"] = base_url
+    timeout_seconds = _llm_timeout_seconds()
     client = OpenAI(
         **client_options,
-        timeout=LLM_ANALYSIS_TIMEOUT_SECONDS,
+        timeout=timeout_seconds,
         max_retries=0,
     )
     messages = [
@@ -1120,7 +1282,7 @@ def _summarize_transcript_chunk(
         summary = _validate_semantic_summary(summary, transcript)
     except APITimeoutError as exc:
         raise LLMAnalysisError(
-            f"{provider} 访谈语义整理请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"
+            f"{provider} 访谈语义整理请求超过 {timeout_seconds} 秒仍未完成。"
         ) from exc
     except APIStatusError as exc:
         raise LLMAnalysisError(_request_error_message(provider, exc.status_code)) from exc
@@ -1161,6 +1323,52 @@ def _summarize_transcript_chunk(
         while len(_SEMANTIC_SUMMARY_CACHE) > RCM_ANALYSIS_CACHE_SIZE:
             _SEMANTIC_SUMMARY_CACHE.popitem(last=False)
     return summary
+
+
+def _chunks_requiring_summary(transcript_chunks: list[str]) -> list[int]:
+    return [
+        index
+        for index, chunk in enumerate(transcript_chunks)
+        if any(
+            _TRANSCRIPT_EVIDENCE_PATTERN.match(line) for line in chunk.splitlines()
+        )
+        and len(chunk.strip()) >= SEMANTIC_SUMMARY_MIN_CHARS
+    ]
+
+
+def _summarize_transcript_chunks(
+    transcript_chunks: list[str],
+    summarizable: list[int],
+    semantic_summaries: list[InterviewSemanticSummary | None],
+    progress_callback: Callable[[int, str], None] | None,
+) -> None:
+    total = len(transcript_chunks)
+    completed = 0
+    state_lock = threading.Lock()
+
+    def summarize(index: int) -> tuple[int, InterviewSemanticSummary]:
+        try:
+            return index, _summarize_transcript_chunk(transcript_chunks[index])
+        except LLMAnalysisError as exc:
+            raise LLMAnalysisError(
+                f"第 {index + 1}/{total} 个访谈片段语义整理失败：{exc}"
+            ) from exc
+
+    with ThreadPoolExecutor(
+        max_workers=min(_analysis_concurrency(), len(summarizable))
+    ) as executor:
+        futures = [executor.submit(summarize, index) for index in summarizable]
+        for future in as_completed(futures):
+            index, summary = future.result()
+            semantic_summaries[index] = summary
+            with state_lock:
+                completed += 1
+                done = completed
+            if progress_callback:
+                progress_callback(
+                    8 + int(2 * done / max(len(summarizable), 1)),
+                    f"已完成 {done}/{len(summarizable)} 个访谈片段的语义整理",
+                )
 
 
 def _merge_change_type(values: list[str]) -> str:
@@ -1222,6 +1430,7 @@ def _analyze_rcm_batch(
         )
     objectives = uncached_objectives
     provider, api_key, base_url, model = _client_settings()
+    timeout_seconds = _llm_timeout_seconds()
     prompt = _build_analysis_prompt(
         objectives,
         transcript,
@@ -1237,7 +1446,7 @@ def _analyze_rcm_batch(
             client_options["base_url"] = base_url
         client = OpenAI(
             **client_options,
-            timeout=LLM_ANALYSIS_TIMEOUT_SECONDS,
+            timeout=timeout_seconds,
             max_retries=0,
         )
         messages = [
@@ -1349,10 +1558,10 @@ def _analyze_rcm_batch(
         logger.error(
             "%s analysis request timed out after %s seconds.",
             provider,
-            LLM_ANALYSIS_TIMEOUT_SECONDS,
+            timeout_seconds,
         )
         raise LLMAnalysisError(
-            f"{provider} 分析请求超过 {LLM_ANALYSIS_TIMEOUT_SECONDS} 秒仍未完成。"
+            f"{provider} 分析请求超过 {timeout_seconds} 秒仍未完成。"
             "请检查网络或模型服务状态；系统已自动拆分较长访谈，请稍后重试。"
         ) from exc
     except APIStatusError as exc:
@@ -1369,12 +1578,12 @@ def _analyze_rcm_batch(
         logger.error(
             "%s analysis could not connect after %d attempts (%s).",
             provider,
-            LLM_CONNECTION_RETRY_ATTEMPTS + 1,
+            _connection_retry_attempts() + 1,
             type(exc).__name__,
         )
         raise LLMAnalysisError(
             f"The {provider} analysis request could not connect after "
-            f"{LLM_CONNECTION_RETRY_ATTEMPTS + 1} attempts. Check network access "
+            f"{_connection_retry_attempts() + 1} attempts. Check network access "
             "and service availability."
         ) from exc
     except APIError as exc:
@@ -1383,7 +1592,7 @@ def _analyze_rcm_batch(
             "%s streaming response failed after %d attempts "
             "(code=%s, type=%s, param=%s, request_id=%s): %s",
             provider,
-            LLM_STREAM_RETRY_ATTEMPTS + 1,
+            _stream_retry_attempts() + 1,
             code or "unknown",
             error_type or "unknown",
             param or "unknown",
@@ -1401,7 +1610,7 @@ def _analyze_rcm_batch(
             details.append(message)
         detail_text = "；".join(details) if details else "服务未提供可识别的错误详情"
         raise LLMAnalysisError(
-            f"{provider} 流式响应返回错误（已重试 {LLM_STREAM_RETRY_ATTEMPTS} 次）：{detail_text}"
+            f"{provider} 流式响应返回错误（已重试 {_stream_retry_attempts()} 次）：{detail_text}"
         ) from exc
     except OpenAIError as exc:
         logger.error("%s analysis request failed (%s).", provider, type(exc).__name__)
@@ -1630,13 +1839,6 @@ def _merge_analysis_rows(
     return merged
 
 
-def _analysis_concurrency() -> int:
-    raw = os.getenv("RCM_ANALYSIS_CONCURRENCY", "").strip()
-    if raw.isdigit() and int(raw) >= 1:
-        return int(raw)
-    return RCM_ANALYSIS_CONCURRENCY
-
-
 def _run_analysis_request(
     transcript_index: int,
     objective_index: int,
@@ -1808,36 +2010,19 @@ def analyze_rcm(
         raise LLMAnalysisError("No RCM control objectives were provided.")
 
     transcript_chunks = _split_transcript(transcript)
+    summarizable = _chunks_requiring_summary(transcript_chunks)
     semantic_summaries: list[InterviewSemanticSummary | None] = [
         None for _ in transcript_chunks
     ]
-    if any(
-        _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
-        for chunk in transcript_chunks
-        for line in chunk.splitlines()
-    ):
+    if summarizable:
         if progress_callback:
             progress_callback(8, "正在逐段整理访谈语义并校验原文证据")
-        for transcript_index, transcript_chunk in enumerate(transcript_chunks):
-            if not any(
-                _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
-                for line in transcript_chunk.splitlines()
-            ):
-                continue
-            try:
-                semantic_summaries[transcript_index] = _summarize_transcript_chunk(
-                    transcript_chunk
-                )
-            except LLMAnalysisError as exc:
-                raise LLMAnalysisError(
-                    f"第 {transcript_index + 1}/{len(transcript_chunks)} 个访谈片段"
-                    f"语义整理失败：{exc}"
-                ) from exc
-            if progress_callback:
-                progress_callback(
-                    8 + int(2 * (transcript_index + 1) / len(transcript_chunks)),
-                    f"已完成 {transcript_index + 1}/{len(transcript_chunks)} 个访谈片段的语义整理",
-                )
+        _summarize_transcript_chunks(
+            transcript_chunks,
+            summarizable,
+            semantic_summaries,
+            progress_callback,
+        )
     objective_batches = [
         objectives[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
         for index in range(0, len(objectives), OBJECTIVES_PER_ANALYSIS_REQUEST)
