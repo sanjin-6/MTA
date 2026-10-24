@@ -1242,6 +1242,7 @@ def test_qwen_http_errors_return_safe_actionable_messages(
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer.time, "sleep", lambda _: None)
     response = httpx.Response(
         status_code,
         request=httpx.Request("POST", "https://dashscope.example/v1/chat/completions"),
@@ -1277,6 +1278,51 @@ def test_qwen_http_errors_return_safe_actionable_messages(
         analyze_rcm(objectives, "访谈逐字稿")
 
     assert "sensitive upstream response" not in str(exc_info.value)
+
+
+def test_qwen_retries_temporary_http_unavailability(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer.time, "sleep", lambda _: None)
+    calls = 0
+    response_body = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+    unavailable = APIStatusError(
+        "temporarily unavailable",
+        response=httpx.Response(
+            503,
+            request=httpx.Request(
+                "POST",
+                "https://dashscope.example/v1/chat/completions",
+            ),
+        ),
+        body={"error": {"message": "temporarily unavailable"}},
+    )
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise unavailable
+        return _FakeCompletionStream(response_body)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([_objective("1")], "访谈逐字稿")
+
+    assert calls == 2
+    assert analysis.results[0].objective_no == "1"
+    assert "retryable HTTP 503" in caplog.text
 
 
 def test_rejects_unknown_provider(monkeypatch: pytest.MonkeyPatch) -> None:

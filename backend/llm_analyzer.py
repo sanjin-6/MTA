@@ -142,8 +142,21 @@ def _request_with_retries(
             return request()
         except APITimeoutError:
             raise
-        except APIStatusError:
-            raise
+        except APIStatusError as exc:
+            retryable = exc.status_code in {408, 409, 429} or exc.status_code >= 500
+            if not retryable or attempt >= LLM_STREAM_RETRY_ATTEMPTS:
+                raise
+            delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+            logger.warning(
+                "%s request failed with retryable HTTP %d; retrying in %d seconds "
+                "(attempt %d/%d).",
+                provider,
+                exc.status_code,
+                delay,
+                attempt + 1,
+                LLM_STREAM_RETRY_ATTEMPTS + 1,
+            )
+            time.sleep(delay)
         except APIConnectionError as exc:
             if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
                 raise
@@ -1276,46 +1289,7 @@ def _analyze_rcm_batch(
                 return unthrottled_request_analysis()
 
         def request_analysis_with_retries() -> RCMRootAnalysis | None:
-            max_attempts = max(LLM_CONNECTION_RETRY_ATTEMPTS, LLM_STREAM_RETRY_ATTEMPTS) + 1
-            for attempt in range(max_attempts):
-                try:
-                    return request_analysis()
-                except APITimeoutError:
-                    raise
-                except APIStatusError:
-                    raise
-                except APIConnectionError as exc:
-                    if attempt >= LLM_CONNECTION_RETRY_ATTEMPTS:
-                        raise
-                    delay = LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                    logger.warning(
-                        "%s analysis connection failed (attempt %d/%d); retrying in %d seconds (%s).",
-                        provider,
-                        attempt + 1,
-                        LLM_CONNECTION_RETRY_ATTEMPTS + 1,
-                        delay,
-                        type(exc).__name__,
-                    )
-                    time.sleep(delay)
-                except APIError as exc:
-                    if attempt >= LLM_STREAM_RETRY_ATTEMPTS:
-                        raise
-                    delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
-                    code, error_type, param, request_id, _ = _stream_error_details(exc)
-                    logger.warning(
-                        "%s streaming response reported an error; retrying in %d seconds "
-                        "(attempt %d/%d, code=%s, type=%s, param=%s, request_id=%s).",
-                        provider,
-                        delay,
-                        attempt + 1,
-                        LLM_STREAM_RETRY_ATTEMPTS + 1,
-                        code or "unknown",
-                        error_type or "unknown",
-                        param or "unknown",
-                        request_id or "unknown",
-                    )
-                    time.sleep(delay)
-            raise AssertionError("The model request retry loop exited without a result.")
+            return _request_with_retries(provider, request_analysis)
 
         analysis = request_analysis_with_retries()
         if analysis is not None:
