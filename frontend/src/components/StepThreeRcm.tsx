@@ -1,7 +1,5 @@
 import {
   AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
   AudioLines,
   CheckCircle2,
   ChevronDown,
@@ -204,9 +202,7 @@ export default function StepThreeRcm({
   onHistoricalRcmFile,
   onReadRCM,
   onAnalyze,
-  onPrevious,
   onViewTrace,
-  onNext,
 }: {
   rcmFile: File | null;
   historicalRcmFile: File | null;
@@ -224,21 +220,25 @@ export default function StepThreeRcm({
   onHistoricalRcmFile: (file: File | null) => void;
   onReadRCM: () => void;
   onAnalyze: () => void;
-  onPrevious: () => void;
   onViewTrace: (objectiveNo: string) => void;
-  onNext: () => void;
 }) {
   const results = analysis?.results ?? [];
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<RcmStatusFilter>("all");
   const summary = summarizeRcm(objectives, results);
+  const coveredObjectives = new Set(results.filter((result) => result.evidence.length > 0).map((result) => result.objective_no)).size;
+  const notMentionedObjectives = Math.max(0, objectives.length - coveredObjectives);
+  const resultById = new Map(results.map((result) => [result.objective_no, result]));
   const visibleObjectives = filterRcmObjectives(
-    objectives,
+    objectives.filter((objective) => {
+      if (!analysis) return true;
+      const result = resultById.get(objective.objective_no);
+      return Boolean(result?.evidence.length || result?.validation_warning);
+    }),
     results,
     searchQuery,
     statusFilter,
   );
-  const resultById = new Map(results.map((result) => [result.objective_no, result]));
 
   return (
     <div className="space-y-6">
@@ -259,12 +259,14 @@ export default function StepThreeRcm({
         </button>
       </div>
 
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="RCM 诊断关键指标">
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6" aria-label="RCM 诊断关键指标">
         {[
           { label: "总控制目标数", value: summary.total, icon: FileSpreadsheet, tone: "text-slate-900", tile: "bg-slate-100 text-slate-600" },
           { label: "已诊断完成", value: `${summary.diagnosed} / ${summary.total}`, icon: CheckCircle2, tone: "text-blue-700", tile: "bg-blue-50 text-blue-700" },
           { label: "合规有效数", value: summary.compliant, icon: CheckCircle2, tone: "text-emerald-700", tile: "bg-emerald-50 text-emerald-700" },
           { label: "存在缺陷 / 风险数", value: summary.risks, icon: AlertTriangle, tone: "text-rose-700", tile: "bg-rose-50 text-rose-700" },
+          { label: "访谈涉及控制目标", value: analysis ? `${coveredObjectives} / ${summary.total}` : "—", icon: Headphones, tone: "text-indigo-700", tile: "bg-indigo-50 text-indigo-700" },
+          { label: "访谈未涉及", value: analysis ? notMentionedObjectives : "—", icon: Circle, tone: "text-slate-600", tile: "bg-slate-100 text-slate-600" },
         ].map(({ label, value, icon: Icon, tone, tile }) => (
           <article key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between gap-2">
@@ -275,6 +277,18 @@ export default function StepThreeRcm({
           </article>
         ))}
       </section>
+
+      {!!results.filter((result) => result.validation_warning).length && (
+        <section role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <h2 className="font-bold">部分诊断结论未通过证据校验</h2>
+          <p className="mt-1 text-xs leading-5">这些结论暂不能导出。请在下方找到对应控制目标查看具体原因；修正逐字稿后重新诊断。仅编辑结论文字不会解除证据校验。</p>
+          <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
+            {results.filter((result) => result.validation_warning).map((result) => (
+              <li key={result.objective_no}>控制目标 {result.objective_no}</li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {analyzing && analysisJob && (
         <section className="rounded-2xl border border-blue-200 bg-blue-50/70 p-5 shadow-sm" aria-live="polite" aria-label="RCM 诊断进度">
@@ -386,7 +400,7 @@ export default function StepThreeRcm({
         </label>
       </section>
 
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+      <section className="hidden" aria-hidden="true">
         <div className="flex items-center justify-between gap-3">
           <div>
             <p className="text-xs font-bold uppercase tracking-wide text-blue-700">ANALYSIS STATUS</p>
@@ -541,10 +555,6 @@ export default function StepThreeRcm({
         </section>
       )}
 
-      <div className="flex flex-col-reverse justify-between gap-3 sm:flex-row">
-        <button type="button" onClick={onPrevious} className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"><ArrowLeft size={16} />上一步</button>
-        <button type="button" onClick={onNext} disabled={!analysis || analyzing || exporting} className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50">下一步：结果溯源<ArrowRight size={16} /></button>
-      </div>
     </div>
   );
 }

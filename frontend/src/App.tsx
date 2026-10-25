@@ -16,7 +16,7 @@ import type {
   RCMRowAnalysis,
   TranscriptSegment,
 } from "./types";
-import { buildTranscript, isRcmDefectAssessmentPending } from "./workflow";
+import { buildTranscript, getRcmExportValidationIssues, isRcmDefectAssessmentPending } from "./workflow";
 
 const AUDIO_LIMIT = 500 * 1024 * 1024;
 const RCM_LIMIT = 50 * 1024 * 1024;
@@ -375,6 +375,14 @@ export default function App() {
 
   const downloadWorkpaper = async () => {
     if (!analysis) return;
+    const validationIssues = getRcmExportValidationIssues(analysis.results);
+    if (validationIssues.length) {
+      setError(
+        `导出前校验未通过。以下控制目标仍有证据警告：${validationIssues.map((result) => `目标 ${result.objective_no}（${result.validation_warning}）`).join("；")}。请核对逐字稿后重新诊断。`,
+      );
+      setCurrentStep(3);
+      return;
+    }
     setExporting(true);
     setError(null);
     setExportNotice("");
@@ -488,6 +496,7 @@ export default function App() {
           />
         )}
         {currentStep === 3 && (
+          <>
           <StepThreeRcm
             rcmFile={rcmFile}
             historicalRcmFile={historicalRcmFile}
@@ -505,19 +514,8 @@ export default function App() {
             onHistoricalRcmFile={onHistoricalRcmFile}
             onReadRCM={() => void readRCM()}
             onAnalyze={() => void analyze()}
-            onPrevious={() => setCurrentStep(2)}
-            onNext={() => {
-              setTraceObjectiveNo(null);
-              setError(null);
-              setCurrentStep(4);
-            }}
-            onViewTrace={(objectiveNo) => {
-              setTraceObjectiveNo(objectiveNo);
-              setCurrentStep(4);
-            }}
+            onViewTrace={(objectiveNo) => setTraceObjectiveNo(objectiveNo)}
           />
-        )}
-        {currentStep === 4 && (
           <StepFourTrace
             audioSources={audioSourceUrls}
             objectives={objectives}
@@ -535,7 +533,7 @@ export default function App() {
             }}
             onPrevious={() => {
               setTraceObjectiveNo(null);
-              setCurrentStep(3);
+              setCurrentStep(2);
             }}
             onNext={() => {
               setTraceObjectiveNo(null);
@@ -543,6 +541,7 @@ export default function App() {
               setCurrentStep(5);
             }}
           />
+          </>
         )}
         {currentStep === 5 && (
           <StepFourExport
@@ -552,7 +551,7 @@ export default function App() {
             exporting={exporting}
             exportNotice={exportNotice}
             onExport={() => void downloadWorkpaper()}
-            onPrevious={() => setCurrentStep(4)}
+            onPrevious={() => setCurrentStep(3)}
             onNewRound={() => {
               startNewRound();
               setCurrentStep(1);

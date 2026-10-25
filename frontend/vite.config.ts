@@ -7,6 +7,9 @@ const apiTarget = "http://127.0.0.1:8001";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    chunkSizeWarningLimit: 1000,
+  },
   server: {
     proxy: Object.fromEntries(
       apiRoutes.map((route) => [route, apiTarget]),

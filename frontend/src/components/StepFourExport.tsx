@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 
 import type { RCMObjective, RCMRootAnalysis } from "../types";
-import { isRcmDefectAssessmentPending } from "../workflow";
+import { getRcmExportValidationIssues, isRcmDefectAssessmentPending } from "../workflow";
 
 function changeTypeClass(changeType: string | undefined): string {
   if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
@@ -40,6 +40,7 @@ export default function StepFourExport({
   onNewRound: () => void;
 }) {
   const results = analysis?.results ?? [];
+  const validationIssues = getRcmExportValidationIssues(results);
 
   return (
     <div className="space-y-6">
@@ -47,7 +48,7 @@ export default function StepFourExport({
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 05 · WORKPAPER EXPORT</p>
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">归类结果表格与导出</h1>
-          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">此表格仅展示本轮保留的归类结论，不添加固定年度标题或封面。导出后可开始新一轮，并重新上传导出的 Excel 继续追加分析。</p>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">下载文件将沿用上传的 RCM 工作簿、工作表和原有版式，在对应控制目标行写入本轮保留的结论；若模板没有结论列，会在原表右侧补充必要列。下方为结果预览，实际导出的 Excel 不会替换成此预览表格格式。</p>
         </div>
         <button
           type="button"
@@ -63,6 +64,15 @@ export default function StepFourExport({
       {demoMode && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-5 text-amber-900">
           当前为静态演示数据。导出的 HTML 表格仅用于界面演示，不是正式审计报告，也不包含真实访谈证据。
+        </div>
+      )}
+      {validationIssues.length > 0 && (
+        <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <strong>暂不能导出：{validationIssues.length} 项结论未通过证据校验</strong>
+          <ul className="mt-1 list-inside list-disc text-xs leading-5">
+            {validationIssues.map((result) => <li key={result.objective_no}>控制目标 {result.objective_no}：{result.validation_warning}</li>)}
+          </ul>
+          <p className="mt-1 text-xs">请返回“诊断与溯源”确认具体问题；若逐字稿有误，修正后重新诊断。仅改结论文字不会解除警告。</p>
         </div>
       )}
       {exportNotice && (

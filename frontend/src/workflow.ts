@@ -19,6 +19,10 @@ export function hasRcmClassification(result: RCMRowAnalysis): boolean {
   );
 }
 
+export function getRcmExportValidationIssues(results: RCMRowAnalysis[]): RCMRowAnalysis[] {
+  return results.filter((result) => Boolean(result.validation_warning && hasRcmClassification(result) && !result.manual_review_override));
+}
+
 export function isRcmDefectAssessmentPending(result: RCMRowAnalysis): boolean {
   if (result.conclusion_status === "effective" || result.conclusion_status === "deficient") {
     return false;

@@ -7,6 +7,7 @@ import {
   filterTranscriptSegments,
   filterRcmObjectives,
   formatClipTimestamp,
+  getRcmExportValidationIssues,
   formatTimestamp,
   isRcmDefectAssessmentPending,
   summarizeRcm,
@@ -97,6 +98,17 @@ describe("transcript workflow", () => {
         }],
       },
     ];
+
+    it("blocks export only for classified findings with unresolved validation warnings", () => {
+      const flagged = [
+        { ...results[1], validation_warning: "引文与逐字稿不匹配" },
+        results[2],
+      ];
+      expect(getRcmExportValidationIssues(flagged).map((item) => item.objective_no)).toEqual(["B2"]);
+      expect(getRcmExportValidationIssues([
+        { ...flagged[0], manual_review_override: true, manual_review_note: "已核对原始访谈" },
+      ])).toEqual([]);
+    });
 
     it("summarizes diagnosed, compliant, risk, and pending control objectives", () => {
       expect(summarizeRcm(objectives, results)).toEqual({

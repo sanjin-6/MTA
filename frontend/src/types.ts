@@ -61,6 +61,8 @@ export interface RCMRowAnalysis {
   reference: string;
   evidence: EvidenceReference[];
   validation_warning?: string;
+  manual_review_override?: boolean;
+  manual_review_note?: string;
 }
 
 export interface EvidenceReference {

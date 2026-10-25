@@ -1,6 +1,7 @@
 import re
+from datetime import datetime, timezone
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import BinaryIO
 from zipfile import BadZipFile
@@ -13,6 +14,8 @@ from backend.schemas import RCMObjective, RCMRootAnalysis, RCMRowAnalysis
 
 _EXPORT_HISTORY_SHEET = "__MTA_EXPORT_HISTORY__"
 _EXPORT_HISTORY_HEADER = "MTA workpaper export history"
+_MANUAL_REVIEW_SHEET = "__MTA_MANUAL_REVIEW__"
+_MANUAL_REVIEW_HEADER = "MTA manual evidence review overrides"
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,46 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
     return objectives
 
 
+def _complete_output_columns(workbook: Workbook, layout: _RCMLayout) -> _RCMLayout:
+    worksheet = workbook[layout.sheet_name]
+    output_headers = (
+        ("activity_column", "Current Control Activities"),
+        ("frequency_column", "Frequency of control activities"),
+        ("walkthrough_column", "Walkthrough document"),
+        ("gap_column", "Control gap noted"),
+        ("deficiency_column", "Deficiency"),
+        ("reference_column", "Reference"),
+    )
+    columns = {name: getattr(layout, name) for name, _ in output_headers}
+    template_column = next((column for column in columns.values() if column is not None), layout.procedure_column)
+    assert template_column is not None
+    template_width = worksheet.column_dimensions[worksheet.cell(layout.header_row, template_column).column_letter].width
+
+    for name, header in output_headers:
+        if columns[name] is not None:
+            continue
+        column = worksheet.max_column + 1
+        columns[name] = column
+        header_cell = worksheet.cell(layout.header_row, column, header)
+        source_header = worksheet.cell(layout.header_row, template_column)
+        if source_header.has_style:
+            header_cell._style = copy(source_header._style)
+        if source_header.number_format:
+            header_cell.number_format = source_header.number_format
+        if source_header.alignment:
+            header_cell.alignment = copy(source_header.alignment)
+        letter = worksheet.cell(layout.header_row, column).column_letter
+        if template_width is not None:
+            worksheet.column_dimensions[letter].width = template_width
+        for row_number in range(layout.header_row + 1, worksheet.max_row + 1):
+            cell = worksheet.cell(row_number, column)
+            source_cell = worksheet.cell(row_number, template_column)
+            if source_cell.has_style:
+                cell._style = copy(source_cell._style)
+
+    return replace(layout, **columns)
+
+
 def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
     workbook = _open_workbook(source)
     history = workbook[_EXPORT_HISTORY_SHEET] if _EXPORT_HISTORY_SHEET in workbook.sheetnames else None
@@ -186,6 +229,14 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
     ):
         raise ValueError(
             f"The workbook uses the reserved worksheet name {_EXPORT_HISTORY_SHEET}."
+        )
+    review_log = workbook[_MANUAL_REVIEW_SHEET] if _MANUAL_REVIEW_SHEET in workbook.sheetnames else None
+    if review_log is not None and (
+        review_log.sheet_state != "hidden"
+        or review_log["A1"].value != _MANUAL_REVIEW_HEADER
+    ):
+        raise ValueError(
+            f"The workbook uses the reserved worksheet name {_MANUAL_REVIEW_SHEET}."
         )
     is_follow_up_export = bool(
         history is not None
@@ -212,12 +263,17 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             or result.change_type
             or result.is_deficiency
         )
-        if result.validation_warning and classified:
+        if result.validation_warning and classified and not result.manual_review_override:
             raise ValueError(
                 f"Control objective {result.objective_no} has a validation warning "
                 "and cannot be exported as a finding."
             )
-        if classified and (
+        if result.manual_review_override and not result.manual_review_note.strip():
+            raise ValueError(
+                f"Control objective {result.objective_no} requires a reviewer note "
+                "for manual evidence-warning override."
+            )
+        if classified and not result.manual_review_override and (
             not result.evidence
             or any(not evidence.quote.strip() for evidence in result.evidence)
         ):
@@ -233,71 +289,26 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             "Analysis contains unknown control objective identifiers: "
             + ", ".join(sorted(unknown_identifiers))
         )
-    has_dedicated_output_columns = any(
-        column is not None
-        for column in (
-            layout.activity_column,
-            layout.frequency_column,
-            layout.walkthrough_column,
-            layout.gap_column,
-            layout.deficiency_column,
-            layout.reference_column,
-        )
-    )
-
+    if result_by_identifier:
+        layout = _complete_output_columns(workbook, layout)
+        worksheet = workbook[layout.sheet_name]
     for objective_no, result in result_by_identifier.items():
         row_number = row_by_identifier[objective_no]
-        if has_dedicated_output_columns:
-            values = (
-                (layout.activity_column, result.current_control_activities),
-                (layout.frequency_column, result.control_frequency),
-                (layout.walkthrough_column, result.walkthrough_document),
-                (layout.gap_column, result.control_gap),
-                (layout.deficiency_column, result.deficiency),
-                (layout.reference_column, _reference_with_sources(result)),
+        values = (
+            (layout.activity_column, result.current_control_activities),
+            (layout.frequency_column, result.control_frequency),
+            (layout.walkthrough_column, result.walkthrough_document),
+            (layout.gap_column, result.control_gap),
+            (layout.deficiency_column, result.deficiency),
+            (layout.reference_column, _reference_with_sources(result)),
+        )
+        for column, value in values:
+            assert column is not None
+            cell = worksheet.cell(row_number, column)
+            cell.value = _append_analysis(
+                cell.value, value, batch_number, is_follow_up_export
             )
-            for column, value in values:
-                if column is not None:
-                    cell = worksheet.cell(row_number, column)
-                    cell.value = _append_analysis(
-                        cell.value, value, batch_number, is_follow_up_export
-                    )
-            deficiency_cell = (
-                worksheet.cell(row_number, layout.deficiency_column)
-                if layout.deficiency_column is not None
-                else None
-            )
-        else:
-            activity_cell = worksheet.cell(row_number, 8)
-            activity_cell.value = _append_analysis(
-                activity_cell.value,
-                (
-                    f"当前控制活动：{result.current_control_activities}\n"
-                    f"控制频率：{result.control_frequency}\n"
-                    f"走访记录：{result.walkthrough_document}"
-                ),
-                batch_number,
-                is_follow_up_export,
-            )
-            gap_cell = worksheet.cell(row_number, 9)
-            gap_cell.value = _append_analysis(
-                gap_cell.value, result.control_gap, batch_number, is_follow_up_export
-            )
-            deficiency_value = worksheet.cell(row_number, 10)
-            deficiency_value.value = _append_analysis(
-                deficiency_value.value,
-                result.deficiency,
-                batch_number,
-                is_follow_up_export,
-            )
-            reference_cell = worksheet.cell(row_number, 11)
-            reference_cell.value = _append_analysis(
-                reference_cell.value,
-                _reference_with_sources(result),
-                batch_number,
-                is_follow_up_export,
-            )
-            deficiency_cell = worksheet.cell(row_number, 10)
+        deficiency_cell = worksheet.cell(row_number, layout.deficiency_column)
 
         if result.is_deficiency and deficiency_cell is not None:
             deficiency_cell.fill = PatternFill(fill_type="solid", fgColor="FADBD8")
@@ -305,6 +316,21 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             font.bold = True
             font.color = "9C0006"
             deficiency_cell.font = font
+
+    overrides = [result for result in result_by_identifier.values() if result.manual_review_override]
+    if overrides:
+        if review_log is None:
+            review_log = workbook.create_sheet(_MANUAL_REVIEW_SHEET)
+            review_log.sheet_state = "hidden"
+            review_log.append([_MANUAL_REVIEW_HEADER])
+            review_log.append(["控制目标编号", "放行时间(UTC)", "审核说明", "证据警告"])
+        for result in overrides:
+            review_log.append([
+                result.objective_no,
+                datetime.now(timezone.utc).isoformat(),
+                result.manual_review_note.strip(),
+                result.validation_warning,
+            ])
 
     if history is None:
         history = workbook.create_sheet(_EXPORT_HISTORY_SHEET)

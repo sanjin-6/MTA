@@ -196,20 +196,21 @@ def test_export_preserves_template_and_highlights_deficiency() -> None:
     workbook = load_workbook(BytesIO(exported))
     worksheet = workbook["RCM"]
 
-    assert worksheet["H2"].value == (
-        "当前控制活动：每月编制银行对账。\n"
-        "控制频率：每月\n"
-        "走访记录：财务人员每月编制银行对账。"
-    )
-    assert worksheet["I2"].value == "未提及复核证据。"
-    assert worksheet["J2"].value == "复核控制未获访谈证据支持。"
-    assert worksheet["K2"].value.startswith("00:01:10-00:01:25\n")
-    assert "interview.wav [recording-1] 70s–85s" in worksheet["K2"].value
-    assert worksheet["J2"].fill.fgColor.rgb == "00FADBD8"
-    assert worksheet["J2"].font.bold is True
-    assert worksheet["J2"].font.italic is True
-    assert worksheet["J3"].value == "无"
-    assert worksheet["J3"].fill.fill_type is None
+    assert worksheet["K2"].value == "每月编制银行对账。"
+    assert worksheet["L2"].value == "每月"
+    assert worksheet["M2"].value == "财务人员每月编制银行对账。"
+    assert worksheet["N2"].value == "未提及复核证据。"
+    assert worksheet["O2"].value == "复核控制未获访谈证据支持。"
+    assert worksheet["P2"].value.startswith("00:01:10-00:01:25\n")
+    assert "interview.wav [recording-1] 70s–85s" in worksheet["P2"].value
+    assert worksheet["O2"].fill.fgColor.rgb == "00FADBD8"
+    assert worksheet["O2"].font.bold is True
+    assert worksheet["O2"].font.italic == worksheet["B2"].font.italic
+    assert worksheet["O3"].value == "无"
+    assert worksheet["O3"].fill.fill_type is None
+    assert worksheet["K1"].value == "Current Control Activities"
+    assert worksheet["L1"].value == "Frequency of control activities"
+    assert worksheet["N1"].value == "Control gap noted"
 
 
 def test_rejects_workbook_without_control_objective_header() -> None:
@@ -243,7 +244,7 @@ def test_export_allows_partial_analysis_and_preserves_untouched_rows() -> None:
     exported = export_workpaper(source.getvalue(), partial)
     worksheet = load_workbook(BytesIO(exported))["RCM"]
 
-    assert worksheet["J2"].value == "复核控制未获访谈证据支持。"
+    assert worksheet["O2"].value == "复核控制未获访谈证据支持。"
     assert worksheet["J3"].value == "上一轮已有结论"
 
 
@@ -264,6 +265,36 @@ def test_export_rejects_duplicate_analysis_identifiers() -> None:
 
     with pytest.raises(ValueError, match="duplicate control objective identifiers"):
         export_workpaper(_workbook_bytes(), duplicate)
+
+
+def test_manual_review_override_requires_note_and_records_audit_entry() -> None:
+    result = _analysis().results[0].model_copy(
+        update={
+            "objective_no": "1",
+            "validation_warning": "该目标结论未通过录音证据或状态校验",
+            "manual_review_override": True,
+            "manual_review_note": "已回听录音并核对受访者回答，接受该警告。",
+        }
+    )
+    exported = export_workpaper(
+        _provided_template_bytes(), RCMRootAnalysis(results=[result])
+    )
+    workbook = load_workbook(BytesIO(exported))
+    worksheet = workbook["__MTA_MANUAL_REVIEW__"]
+
+    assert worksheet.sheet_state == "hidden"
+    assert worksheet["A3"].value == "1"
+    assert worksheet["C3"].value == "已回听录音并核对受访者回答，接受该警告。"
+    assert worksheet["D3"].value == "该目标结论未通过录音证据或状态校验"
+
+
+def test_manual_review_override_requires_a_reviewer_note() -> None:
+    result = _analysis().results[0].model_copy(
+        update={"objective_no": "1", "validation_warning": "校验警告", "manual_review_override": True}
+    )
+
+    with pytest.raises(ValueError, match="requires a reviewer note"):
+        export_workpaper(_provided_template_bytes(), RCMRootAnalysis(results=[result]))
 
 
 def test_export_rejects_classification_without_quoted_recording_evidence() -> None:

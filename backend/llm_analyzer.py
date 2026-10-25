@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Literal, TypeVar
 
@@ -24,6 +25,7 @@ from backend.schemas import (
     RCMRootAnalysis,
     RCMRowAnalysis,
 )
+from backend.topic_router import STRONG_SCORE, RoutingResult, route_objectives
 
 logger = logging.getLogger(__name__)
 _SOURCE_TIMESTAMP_PATTERN = re.compile(
@@ -56,6 +58,10 @@ EVIDENCE_FUZZY_MATCH_RATIO = 0.9
 EVIDENCE_FUZZY_ANCHOR_CHARS = 4
 EVIDENCE_FUZZY_MATCH_MIN_CHARS = 6
 SEMANTIC_SUMMARY_MIN_CHARS = 800
+TOPIC_ROUTING_MODES = ("off", "shadow", "on")
+DEFAULT_TOPIC_ROUTING_MODE = "off"
+
+
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
     raw = os.getenv(name, "").strip()
     if raw.isdigit() and int(raw) >= minimum:
@@ -71,7 +77,17 @@ def _analysis_concurrency() -> int:
     return _env_int("RCM_ANALYSIS_CONCURRENCY", RCM_ANALYSIS_CONCURRENCY)
 
 
+def _topic_routing_mode() -> str:
+    raw = os.getenv("RCM_TOPIC_ROUTING", DEFAULT_TOPIC_ROUTING_MODE).strip().casefold()
+    if raw in {"on", "1", "true", "yes"}:
+        return "on"
+    if raw in {"shadow", "log"}:
+        return "shadow"
+    return DEFAULT_TOPIC_ROUTING_MODE
+
+
 _LLM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(_analysis_concurrency())
+
 _ANALYSIS_CACHE: OrderedDict[str, RCMRowAnalysis] = OrderedDict()
 _ANALYSIS_CACHE_LOCK = threading.Lock()
 _SEMANTIC_SUMMARY_CACHE: OrderedDict[str, InterviewSemanticSummary] = OrderedDict()
@@ -496,6 +512,9 @@ def validate_analysis_evidence(
     analysis: RCMRootAnalysis,
     transcript: str,
 ) -> RCMRootAnalysis:
+    results_to_validate = [
+        result for result in analysis.results if not result.manual_review_override
+    ]
     objectives = [
         RCMObjective(
             objective_no=result.objective_no,
@@ -503,9 +522,21 @@ def validate_analysis_evidence(
             key_procedure="",
             worksheet_row=index,
         )
-        for index, result in enumerate(analysis.results, start=1)
+        for index, result in enumerate(results_to_validate, start=1)
     ]
-    return _validate_analysis(analysis, objectives, transcript)
+    validated = _validate_analysis(
+        RCMRootAnalysis(results=results_to_validate), objectives, transcript
+    )
+    validated_by_id = {result.objective_no: result for result in validated.results}
+    original_by_id = {result.objective_no: result for result in analysis.results}
+    return RCMRootAnalysis(
+        results=[
+            original_by_id[result.objective_no]
+            if original_by_id[result.objective_no].manual_review_override
+            else validated_by_id[result.objective_no]
+            for result in analysis.results
+        ]
+    )
 
 
 def _normalize_evidence_text(value: str) -> str:
@@ -1839,6 +1870,15 @@ def _merge_analysis_rows(
     return merged
 
 
+@dataclass(frozen=True)
+class _AnalysisRequest:
+    transcript_index: int
+    objective_index: int
+    transcript_chunk: str
+    objective_batch: list[RCMObjective]
+    is_fallback: bool = False
+
+
 def _run_analysis_request(
     transcript_index: int,
     objective_index: int,
@@ -1874,20 +1914,33 @@ def _run_analysis_request(
         ) from exc
 
 
+def _batches_per_chunk(
+    requests: list[_AnalysisRequest],
+) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    for request in requests:
+        counts[request.transcript_index] = max(
+            counts.get(request.transcript_index, 0),
+            request.objective_index + 1,
+        )
+    return counts
+
+
 def _run_analysis_requests_concurrently(
-    requests: list[tuple[int, int, str, list[RCMObjective]]],
+    requests: list[_AnalysisRequest],
     transcript_chunks: list[str],
-    objective_batches: list[list[RCMObjective]],
     partial_rows: dict[str, list[RCMRowAnalysis]],
     progress_callback: Callable[[int, str], None] | None,
     historical_rcm: str | None = None,
     warning_callback: Callable[[str], None] | None = None,
     batch_callback: Callable[[list[RCMRowAnalysis]], None] | None = None,
     semantic_summaries: list[InterviewSemanticSummary | None] | None = None,
-) -> None:
+) -> list[RCMRowAnalysis]:
     total_requests = len(requests)
+    if total_requests == 0:
+        return []
     transcript_chunk_count = len(transcript_chunks)
-    objective_batch_count = len(objective_batches)
+    batches_per_chunk = _batches_per_chunk(requests)
     concurrency = min(_analysis_concurrency(), total_requests)
 
     completed_count = 0
@@ -1919,40 +1972,41 @@ def _run_analysis_requests_concurrently(
         publish_progress(
             overall_progress,
             f"访谈片段 {transcript_index + 1}/{transcript_chunk_count}，"
-            f"控制目标批次 {objective_index + 1}/{objective_batch_count}：{message}",
+            f"控制目标批次 {objective_index + 1}/"
+            f"{batches_per_chunk.get(transcript_index, 1)}：{message}",
         )
 
     def run_request(
-        request: tuple[int, int, str, list[RCMObjective]],
+        request: _AnalysisRequest,
     ) -> tuple[int, int, RCMRootAnalysis]:
-        transcript_index, objective_index, transcript_chunk, objective_batch = request
         logger.info(
             "Starting RCM analysis batch: transcript chunk %d/%d, objective batch %d/%d, "
-            "%d transcript characters, %d objectives.",
-            transcript_index + 1,
+            "%d transcript characters, %d objectives%s.",
+            request.transcript_index + 1,
             transcript_chunk_count,
-            objective_index + 1,
-            objective_batch_count,
-            len(transcript_chunk),
-            len(objective_batch),
+            request.objective_index + 1,
+            batches_per_chunk.get(request.transcript_index, 1),
+            len(request.transcript_chunk),
+            len(request.objective_batch),
+            " (fallback)" if request.is_fallback else "",
         )
         partial_analysis = _run_analysis_request(
-            transcript_index,
-            objective_index,
-            transcript_chunk,
-            objective_batch,
+            request.transcript_index,
+            request.objective_index,
+            request.transcript_chunk,
+            request.objective_batch,
             transcript_chunk_count,
-            objective_batch_count,
+            batches_per_chunk.get(request.transcript_index, 1),
             lambda progress, message: report_batch_progress(
-                transcript_index, objective_index, progress, message
+                request.transcript_index, request.objective_index, progress, message
             ),
             historical_rcm,
             warning_callback,
-            semantic_summaries[transcript_index]
+            semantic_summaries[request.transcript_index]
             if semantic_summaries is not None
             else None,
         )
-        return transcript_index, objective_index, partial_analysis
+        return request.transcript_index, request.objective_index, partial_analysis
 
     collected: list[tuple[int, int, RCMRootAnalysis]] = []
     executor = ThreadPoolExecutor(max_workers=concurrency)
@@ -1968,13 +2022,14 @@ def _run_analysis_requests_concurrently(
             )
             collected.append((transcript_index, objective_index, partial_analysis))
             if batch_callback:
-                changed_objectives = {
-                    result.objective_no
-                    for result in partial_analysis.results
+                request_batches = {
+                    result.objective_no: result for result in partial_analysis.results
                 }
                 snapshot = []
-                for objective in objective_batches[objective_index]:
-                    if objective.objective_no not in changed_objectives:
+                for objective in _request_batch_for(
+                    requests, transcript_index, objective_index
+                ):
+                    if objective.objective_no not in request_batches:
                         continue
                     matching_rows = [
                         result
@@ -1992,9 +2047,115 @@ def _run_analysis_requests_concurrently(
     # Merge in the original deterministic order (transcript chunk, then objective
     # batch) so concurrent completion order cannot change the reported text.
     collected.sort(key=lambda item: (item[0], item[1]))
+    merged_results: list[RCMRowAnalysis] = []
     for _, _, partial_analysis in collected:
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
+            merged_results.append(result)
+    return merged_results
+
+
+def _request_batch_for(
+    requests: list[_AnalysisRequest],
+    transcript_index: int,
+    objective_index: int,
+) -> list[RCMObjective]:
+    for request in requests:
+        if (
+            request.transcript_index == transcript_index
+            and request.objective_index == objective_index
+        ):
+            return request.objective_batch
+    return []
+
+
+def _build_full_requests(
+    transcript_chunks: list[str],
+    objective_batches: list[list[RCMObjective]],
+) -> list[_AnalysisRequest]:
+    return [
+        _AnalysisRequest(
+            transcript_index,
+            objective_index,
+            transcript_chunks[transcript_index],
+            objective_batch,
+        )
+        for transcript_index in range(len(transcript_chunks))
+        for objective_index, objective_batch in enumerate(objective_batches)
+    ]
+
+
+def _build_routed_requests(
+    transcript_chunks: list[str],
+    objectives: list[RCMObjective],
+    routing: RoutingResult,
+) -> list[_AnalysisRequest]:
+    chunk_objectives: dict[int, list[RCMObjective]] = {
+        index: [] for index in range(len(transcript_chunks))
+    }
+    # Preserve the original objective order so batched output stays deterministic.
+    for objective in objectives:
+        route = routing.routes.get(objective.objective_no)
+        if route is None:
+            continue
+        for chunk_index in route.included_chunk_indices:
+            if 0 <= chunk_index < len(transcript_chunks):
+                chunk_objectives[chunk_index].append(objective)
+    requests: list[_AnalysisRequest] = []
+    for transcript_index, chunk_objs in chunk_objectives.items():
+        if not chunk_objs:
+            continue
+        batches = [
+            chunk_objs[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
+            for index in range(0, len(chunk_objs), OBJECTIVES_PER_ANALYSIS_REQUEST)
+        ]
+        for objective_index, objective_batch in enumerate(batches):
+            requests.append(
+                _AnalysisRequest(
+                    transcript_index,
+                    objective_index,
+                    transcript_chunks[transcript_index],
+                    objective_batch,
+                )
+            )
+    return requests
+
+
+def _build_fallback_requests(
+    objectives: list[RCMObjective],
+    transcript_chunks: list[str],
+    routing: RoutingResult,
+    start_objective_index: int,
+) -> list[_AnalysisRequest]:
+    """Build requests covering the chunks the router skipped for low-confidence
+    objectives that produced no conclusion."""
+
+    chunk_objectives: dict[int, list[RCMObjective]] = {}
+    for objective in objectives:
+        route = routing.routes.get(objective.objective_no)
+        included = set(route.included_chunk_indices) if route else set()
+        for chunk_index in range(len(transcript_chunks)):
+            if chunk_index in included:
+                continue
+            chunk_objectives.setdefault(chunk_index, []).append(objective)
+    requests: list[_AnalysisRequest] = []
+    for transcript_index, chunk_objs in chunk_objectives.items():
+        batches = [
+            chunk_objs[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
+            for index in range(0, len(chunk_objs), OBJECTIVES_PER_ANALYSIS_REQUEST)
+        ]
+        for offset, objective_batch in enumerate(batches):
+            requests.append(
+                _AnalysisRequest(
+                    transcript_index,
+                    start_objective_index + offset,
+                    transcript_chunks[transcript_index],
+                    objective_batch,
+                    is_fallback=True,
+                )
+            )
+    return requests
+
 
 
 def analyze_rcm(
@@ -2027,46 +2188,54 @@ def analyze_rcm(
         objectives[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
         for index in range(0, len(objectives), OBJECTIVES_PER_ANALYSIS_REQUEST)
     ]
-    requests = [
-        (transcript_index, objective_index, transcript_chunk, objective_batch)
-        for transcript_index, transcript_chunk in enumerate(transcript_chunks)
-        for objective_index, objective_batch in enumerate(objective_batches)
-    ]
+    routing = _compute_routing(
+        objectives, transcript_chunks, semantic_summaries
+    )
+    mode = _topic_routing_mode()
+    use_routing = (
+        mode == "on"
+        and routing is not None
+        and not routing.aborted
+    )
+    if use_routing:
+        requests = _build_routed_requests(
+            transcript_chunks, objectives, routing
+        )
+        if not requests:
+            requests = _build_full_requests(transcript_chunks, objective_batches)
+        logger.info(
+            "RCM topic routing active: %d objective(s) across %d chunk(s) yields "
+            "%d request(s) instead of the full %d.",
+            len(objectives),
+            len(transcript_chunks),
+            len(requests),
+            len(transcript_chunks) * len(objective_batches),
+        )
+    else:
+        requests = _build_full_requests(transcript_chunks, objective_batches)
+
     partial_rows: dict[str, list[RCMRowAnalysis]] = {
         objective.objective_no: [] for objective in objectives
     }
-    total_requests = len(requests)
+    _execute_requests(
+        requests,
+        transcript_chunks,
+        objective_batches,
+        partial_rows,
+        progress_callback,
+        historical_rcm,
+        warning_callback,
+        batch_callback,
+        semantic_summaries,
+    )
 
-    if total_requests == 1:
-        transcript_index, objective_index, transcript_chunk, objective_batch = requests[0]
-        logger.info(
-            "Starting RCM analysis batch 1/1: transcript chunk 1/1, "
-            "%d transcript characters, %d objectives.",
-            len(transcript_chunk),
-            len(objective_batch),
-        )
-        partial_analysis = _run_analysis_request(
-            transcript_index,
-            objective_index,
-            transcript_chunk,
-            objective_batch,
-            len(transcript_chunks),
-            len(objective_batches),
-            progress_callback,
-            historical_rcm,
-            warning_callback,
-            semantic_summaries[transcript_index],
-        )
-        for result in partial_analysis.results:
-            partial_rows[result.objective_no].append(result)
-        if batch_callback:
-            batch_callback(partial_analysis.results)
-    else:
-        _run_analysis_requests_concurrently(
-            requests,
+    if use_routing and routing is not None:
+        _run_low_confidence_fallback(
+            objectives,
             transcript_chunks,
             objective_batches,
             partial_rows,
+            routing,
             progress_callback,
             historical_rcm,
             warning_callback,
@@ -2083,7 +2252,7 @@ def analyze_rcm(
             for objective in objectives
         ]
     )
-    if progress_callback and total_requests > 1:
+    if progress_callback and len(requests) > 1:
         progress_callback(95, "所有访谈分段已完成，正在合并并校验证据")
     validated = _validate_analysis(merged, objectives, transcript)
     objective_by_id = {
@@ -2093,4 +2262,204 @@ def analyze_rcm(
     for result in validated.results:
         if not result.control_objective:
             result.control_objective = objective_by_id[result.objective_no].control_objective
+
+    if mode == "shadow" and routing is not None and not routing.aborted:
+        _log_shadow_routing(objectives, transcript_chunks, routing, validated)
+
     return validated
+
+
+def _compute_routing(
+    objectives: list[RCMObjective],
+    transcript_chunks: list[str],
+    semantic_summaries: list[InterviewSemanticSummary | None],
+) -> RoutingResult | None:
+    mode = _topic_routing_mode()
+    if mode == "off":
+        return None
+    summary_texts = [
+        _summary_to_text(semantic_summaries[index])
+        if index < len(semantic_summaries)
+        else None
+        for index in range(len(transcript_chunks))
+    ]
+    try:
+        return route_objectives(objectives, transcript_chunks, summary_texts)
+    except Exception as exc:  # noqa: BLE001 - routing must never break analysis
+        logger.warning("RCM topic routing failed (%s); falling back to full scan.", exc)
+        return None
+
+
+def _summary_to_text(summary: InterviewSemanticSummary | None) -> str | None:
+    if summary is None or not summary.facts:
+        return None
+    return " ".join(fact.summary for fact in summary.facts)
+
+
+def _execute_requests(
+    requests: list[_AnalysisRequest],
+    transcript_chunks: list[str],
+    objective_batches: list[list[RCMObjective]],
+    partial_rows: dict[str, list[RCMRowAnalysis]],
+    progress_callback: Callable[[int, str], None] | None,
+    historical_rcm: str | None,
+    warning_callback: Callable[[str], None] | None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None,
+    semantic_summaries: list[InterviewSemanticSummary | None] | None,
+) -> RCMRootAnalysis | None:
+    total_requests = len(requests)
+    if total_requests == 0:
+        return None
+
+    if total_requests == 1:
+        request = requests[0]
+        logger.info(
+            "Starting RCM analysis batch 1/1: transcript chunk 1/1, "
+            "%d transcript characters, %d objectives.",
+            len(request.transcript_chunk),
+            len(request.objective_batch),
+        )
+        partial_analysis = _run_analysis_request(
+            request.transcript_index,
+            request.objective_index,
+            request.transcript_chunk,
+            request.objective_batch,
+            len(transcript_chunks),
+            1,
+            progress_callback,
+            historical_rcm,
+            warning_callback,
+            semantic_summaries[request.transcript_index]
+            if semantic_summaries is not None
+            else None,
+        )
+        for result in partial_analysis.results:
+            partial_rows[result.objective_no].append(result)
+        if batch_callback:
+            batch_callback(partial_analysis.results)
+        return partial_analysis
+
+    _run_analysis_requests_concurrently(
+        requests,
+        transcript_chunks,
+        partial_rows,
+        progress_callback,
+        historical_rcm,
+        warning_callback,
+        batch_callback,
+        semantic_summaries,
+    )
+    return None
+
+
+def _run_low_confidence_fallback(
+    objectives: list[RCMObjective],
+    transcript_chunks: list[str],
+    objective_batches: list[list[RCMObjective]],
+    partial_rows: dict[str, list[RCMRowAnalysis]],
+    routing: RoutingResult,
+    progress_callback: Callable[[int, str], None] | None,
+    historical_rcm: str | None,
+    warning_callback: Callable[[str], None] | None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None,
+    semantic_summaries: list[InterviewSemanticSummary | None] | None,
+) -> None:
+    """Re-scan skipped chunks for objectives the router was unsure about.
+
+    Only objectives whose best route score is below the strong threshold *and*
+    that produced no conclusive result are re-run, so a weakly-lexical but
+    genuinely relevant objective is not silently dropped. Objectives with a
+    strong lexical match are trusted.
+    """
+
+    fallback_objectives: list[RCMObjective] = []
+    for objective in objectives:
+        route = routing.routes.get(objective.objective_no)
+        if route is None:
+            continue
+        if route.best_score >= STRONG_SCORE:
+            continue
+        if len(route.included_chunk_indices) >= len(transcript_chunks):
+            continue
+        has_conclusion = any(
+            row.conclusion_status in {"effective", "deficient"}
+            for row in partial_rows.get(objective.objective_no, [])
+        )
+        if not has_conclusion:
+            fallback_objectives.append(objective)
+    if not fallback_objectives:
+        return
+
+    logger.info(
+        "RCM topic routing fallback: re-scanning skipped chunks for %d "
+        "low-confidence objective(s).",
+        len(fallback_objectives),
+    )
+    if progress_callback:
+        progress_callback(
+            92,
+            f"正在复核 {len(fallback_objectives)} 个低置信控制目标以预防漏判",
+        )
+    fallback_requests = _build_fallback_requests(
+        fallback_objectives,
+        transcript_chunks,
+        routing,
+        start_objective_index=0,
+    )
+    if not fallback_requests:
+        return
+    _run_analysis_requests_concurrently(
+        fallback_requests,
+        transcript_chunks,
+        partial_rows,
+        None,
+        historical_rcm,
+        warning_callback,
+        batch_callback,
+        semantic_summaries,
+    )
+
+
+def _log_shadow_routing(
+    objectives: list[RCMObjective],
+    transcript_chunks: list[str],
+    routing: RoutingResult,
+    validated: RCMRootAnalysis,
+) -> None:
+    result_by_no = {result.objective_no: result for result in validated.results}
+    missed: list[str] = []
+    for objective in objectives:
+        route = routing.routes.get(objective.objective_no)
+        if route is None:
+            continue
+        skipped = set(range(len(transcript_chunks))) - set(
+            route.included_chunk_indices
+        )
+        if not skipped:
+            continue
+        result = result_by_no.get(objective.objective_no)
+        if result is None or result.conclusion_status not in {"effective", "deficient"}:
+            continue
+        missed_chunks = [
+            chunk_index
+            for chunk_index in skipped
+            if any(
+                evidence.quote
+                and evidence.quote in transcript_chunks[chunk_index]
+                for evidence in result.evidence
+            )
+        ]
+        if not missed_chunks:
+            continue
+        missed.append(
+            f"{objective.objective_no} (validated evidence found in "
+            f"{len(missed_chunks)}/{len(skipped)} skipped chunk(s), "
+            f"best_score={route.best_score:.2f})"
+        )
+    if missed:
+        logger.warning(
+            "RCM topic routing shadow: %d objective(s) concluded from chunks the "
+            "router would have skipped; routing may be unsafe for: %s",
+            len(missed),
+            "; ".join(missed),
+        )

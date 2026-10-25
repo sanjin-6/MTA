@@ -48,6 +48,66 @@ $env:QWEN_MODEL = "qwen3.5-plus"
 
 百炼兼容 API 地址默认使用中国内地 `https://dashscope.aliyuncs.com/compatible-mode/v1`。如使用其他地域或业务空间专属地址，可设置 `DASHSCOPE_BASE_URL`；API Key 必须与所选地域匹配。切换文本分析到 OpenAI 时，设置 `AUDIT_LLM_PROVIDER` 为 `openai` 并配置 `OPENAI_API_KEY`；可选使用 `OPENAI_MODEL` 和 `OPENAI_BASE_URL`。无论选用哪种文本分析服务，音频转写都需要讯飞 `XFYUN_APP_ID` 和 `XFYUN_API_SECRET`。所有密钥只从环境变量读取，不要写入或提交到仓库文件。修改配置后重启 FastAPI。
 
+## FFmpeg 安装与检查
+
+MTA 依赖 FFmpeg 进行音频标准化和录音片段播放。请先从 FFmpeg 官方下载页面获取 Windows 版本并安装，或使用组织批准的软件包管理器安装；将 FFmpeg 的 `bin` 目录添加到 `PATH`。重新打开 PowerShell 后运行以下命令，确认系统能够找到程序：
+
+```powershell
+ffmpeg -version
+```
+
+命令无法识别时，请检查 `PATH` 是否指向包含 `ffmpeg.exe` 的目录，并重启终端及 FastAPI 服务。FFmpeg 的下载渠道和安装包可能随时间变化，下载时请使用可信来源。
+
+## 配置项速查
+
+所有密钥都应通过环境变量配置，不要提交到仓库。以下命令只对当前 PowerShell 会话生效；关闭窗口后需要重新设置，或按组织安全规范配置为用户环境变量。
+
+| 环境变量 | 必需条件 | 用途 / 默认值 |
+| --- | --- | --- |
+| `XFYUN_APP_ID` | 使用讯飞转录时必需 | LFASR 应用 ID；声纹 App ID 默认沿用此值 |
+| `XFYUN_API_SECRET` | 使用讯飞转录时必需 | LFASR API Secret |
+| `XFYUN_VOICEPRINT_API_KEY` | 使用声纹功能时必需 | 声纹服务 API Key |
+| `XFYUN_VOICEPRINT_API_SECRET` | 使用声纹功能时必需 | 声纹服务 API Secret |
+| `XFYUN_VOICEPRINT_APP_ID` | 可选 | 单独指定声纹服务 App ID |
+| `XFYUN_SPEAKER_NUMBER` | 可选 | 预期说话人数，默认 `2`；`0` 表示盲分，范围 `0-10` |
+| `XFYUN_LFASR_BASE_URL` | 可选 | 覆盖 LFASR 服务地址；必须使用 HTTPS |
+| `XFYUN_VOICEPRINT_DB_PATH` | 可选 | 指定本机声纹档案 SQLite 数据库路径 |
+| `AUDIT_LLM_PROVIDER` | 使用 AI 校对或 RCM 分析时必需 | `qwen` 或 `openai`；Qwen 配置示例中使用 `qwen` |
+| `DASHSCOPE_API_KEY` | 使用 Qwen 时必需 | 阿里云百炼 API Key |
+| `DASHSCOPE_BASE_URL` | 可选 | Qwen 兼容 API 地址；默认中国内地地址见上文 |
+| `QWEN_MODEL` | 可选 | Qwen 模型名；示例为 `qwen3.5-plus` |
+| `OPENAI_API_KEY` | 使用 OpenAI 时必需 | OpenAI API Key |
+| `OPENAI_MODEL` | 可选 | OpenAI 模型名，由服务端/账户支持情况决定 |
+| `OPENAI_BASE_URL` | 可选 | OpenAI 兼容 API 地址 |
+| `LLM_TIMEOUT_SECONDS` | 可选 | 模型请求超时秒数，默认 `180` |
+| `LLM_CONNECTION_RETRY_ATTEMPTS` | 可选 | 连接失败重试次数，默认 `2` |
+| `LLM_STREAM_RETRY_ATTEMPTS` | 可选 | 流式响应重试次数，默认 `2` |
+| `RCM_ANALYSIS_CONCURRENCY` | 可选 | RCM 分析并发数，默认 `4` |
+| `ASR_CONCURRENCY` | 可选 | 转录并发数，默认 `3` |
+
+## 使用流程
+
+1. 在“上传”步骤添加一段或多段 MP3、WAV 或 M4A 录音；每个音频文件最大 500 MB。也可以加载内置演示数据熟悉界面，演示结果不是实际审计结论。
+2. 上传录音前，确认已获准将完整录音发送至讯飞 LFASR 云服务。开始转录后，等待任务完成。
+3. 在逐字稿步骤切换录音来源、播放音频并逐句校对；可编辑文本、映射说话人姓名，也可选择 AI 术语校对。AI 校对会把逐字稿发送给已配置的 LLM 服务，结果仍需人工复核。
+4. 在 RCM 步骤上传 `.xlsx` 工作簿并读取控制目标。可选上传历史 RCM 底稿（`.xlsx` 或 `.csv`）；它用于辅助分析，不替代待导出的 RCM 工作簿。
+5. 启动分析前确认逐字稿和/或历史底稿可以发送给已配置的 LLM 服务。查看分析结论及证据溯源，必要时编辑或删除结论；每条新归类都需要可回溯的录音证据。
+6. 在导出步骤下载 Excel 工作底稿。新一轮访谈请以之前导出的工作簿为基础重新上传，系统会追加新的访谈批次；已删除的分析结论不会清除原工作簿已有内容。
+
+## 常见问题
+
+- **页面显示后端离线或请求失败**：确认 FastAPI 正在运行，并且开发环境后端端口为 `8001`；前端开发服务器默认代理到该端口。
+- **根路径提示前端资源未构建**：这是单服务运行模式的提示。进入 `frontend` 运行 `npm ci` 和 `npm run build`，再启动 FastAPI。
+- **提示找不到 FFmpeg**：运行 `ffmpeg -version` 检查安装和 `PATH`；更新环境变量后重新打开终端并重启 FastAPI。
+- **讯飞或模型服务报配置/认证错误**：确认对应环境变量已设置在启动 FastAPI 的同一个 PowerShell 会话中，检查密钥、服务地域与 API 地址，然后重启服务。
+- **工作簿无法读取或没有控制目标**：确认文件是 `.xlsx`，且包含控制目标列；控制目标编号需唯一。历史底稿支持 `.xlsx` 或 `.csv`。
+- **无法导出分析结果**：检查每条结论的录音证据及时间范围，按界面提示修正证据警告后重新分析或导出。
+- **上传失败或文件过大**：录音上限为 500 MB，RCM 工作簿及历史底稿上限为 50 MB；仅支持上述文件格式。
+
+## 部署与访问安全
+
+README 中的启动命令绑定 `127.0.0.1`，表示服务仅供运行它的本机访问，适合本地开发或单机使用。不要仅为了方便就改为 `0.0.0.0` 并暴露到公网：项目没有在此文档中提供生产级身份认证、访问控制或传输加密配置。若需供其他用户访问，请先由部署负责人配置 HTTPS、身份认证、网络访问限制、密钥管理、日志与数据保留策略，并评估录音、逐字稿和声纹数据的合规要求；不要将真实密钥或客户数据放入 GitHub。
+
 ## 本地开发启动
 
 在两个 PowerShell 窗口中从仓库根目录启动。

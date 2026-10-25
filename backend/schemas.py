@@ -101,6 +101,14 @@ class RCMRowAnalysis(RCMDiagnosisItem):
         default="",
         description="Server-generated evidence validation warning; leave empty in model output",
     )
+    manual_review_override: bool = Field(
+        default=False,
+        description="Explicit human approval to export a finding despite its evidence warning",
+    )
+    manual_review_note: str = Field(
+        default="",
+        description="Reviewer rationale for overriding the evidence warning",
+    )
 
     @model_validator(mode="before")
     @classmethod

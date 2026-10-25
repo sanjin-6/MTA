@@ -309,7 +309,7 @@ export default function StepFourTrace({
   onPrevious: () => void;
   onNext: () => void;
 }) {
-  const results = analysis?.results ?? [];
+  const results = (analysis?.results ?? []).filter((result) => result.evidence.length > 0 || result.validation_warning);
   const cardRefs = useRef(new Map<string, HTMLElement>());
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedObjectiveNo, setHighlightedObjectiveNo] = useState<string | null>(null);
@@ -335,8 +335,8 @@ export default function StepFourTrace({
   return (
     <div className="space-y-6">
       <div>
-        <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 04 · FINDING TRACEABILITY</p>
-        <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">RCM 归类结果与证据溯源</h1>
+        <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">RCM FINDINGS & EVIDENCE</p>
+        <h2 className="mt-2 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">诊断结论与访谈依据</h2>
         <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">
           悬停任意归类结论查看它关联的全部录音来源和前后完整对话上下文；可直接试听对应时间段。结论可编辑，也可删除不需要的整条控制目标，不要求逐项确认。
         </p>
@@ -412,22 +412,43 @@ export default function StepFourTrace({
                 <Trash2 size={14} />删除此条结论
               </button>
             </div>
-            <div className="grid gap-x-6 gap-y-4 px-5 py-5 md:grid-cols-2">
+            {result.validation_warning && (
+              <div role="alert" className={`mx-5 mt-4 rounded-lg border px-4 py-3 text-xs leading-5 ${result.manual_review_override ? "border-violet-200 bg-violet-50 text-violet-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
+                <strong>{result.manual_review_override ? "已由人工复核放行，原始证据警告仍保留：" : "证据校验未通过，本条暂不能导出："}</strong> {result.validation_warning}
+                {!result.manual_review_override && <span className="mt-1 block">可先修正下方结论；如经人工核对后仍需保留，请填写审核说明并确认放行。该操作会在导出工作簿中留下审核记录。</span>}
+                {result.manual_review_override && <span className="mt-1 block">审核说明：{result.manual_review_note || "（未填写）"}</span>}
+              </div>
+            )}
+            {result.validation_warning && !result.manual_review_override && (
+              <div className="mx-5 mt-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <label className="block text-xs font-semibold text-slate-700">
+                  人工复核说明（必填）
+                  <textarea
+                    value={result.manual_review_note ?? ""}
+                    onChange={(event) => onUpdate(result.objective_no, { manual_review_note: event.target.value })}
+                    rows={2}
+                    className="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-normal"
+                    placeholder="说明已核对哪些访谈内容，以及为何接受该证据校验警告"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={!result.manual_review_note?.trim()}
+                  onClick={() => {
+                    if (window.confirm(`确认已人工核对控制目标 ${result.objective_no} 的访谈内容，并允许其带警告导出？系统会在工作簿中记录本次放行。`)) {
+                      onUpdate(result.objective_no, { manual_review_override: true });
+                    }
+                  }}
+                  className="mt-3 rounded-lg border border-violet-300 bg-white px-3 py-2 text-xs font-semibold text-violet-800 hover:bg-violet-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  人工复核并允许导出
+                </button>
+              </div>
+            )}
+            <div className="grid gap-4 px-5 py-5 md:grid-cols-3">
               <TraceableConclusion label="实际控制活动" value={result.current_control_activities} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { current_control_activities: value })} />
-              <TraceableConclusion label="控制频率" value={result.control_frequency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { control_frequency: value })} />
-              <TraceableConclusion label="走访记录" value={result.walkthrough_document} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { walkthrough_document: value })} />
-              <TraceableConclusion label="控制差距" value={result.control_gap} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { control_gap: value })} />
-              <TraceableConclusion label="缺陷识别" value={result.deficiency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { deficiency: value, is_deficiency: Boolean(value.trim() && value.trim() !== "无") })} />
-              <TraceableConclusion label="访谈引用" value={result.reference} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { reference: value })} />
-              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={result.is_deficiency}
-                  onChange={(event) => onUpdate(result.objective_no, { is_deficiency: event.target.checked })}
-                  className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                标记为内控缺陷
-              </label>
+              <TraceableConclusion label="控制活动频率" value={result.control_frequency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { control_frequency: value })} />
+              <TraceableConclusion label="是否为缺陷" value={result.is_deficiency ? result.deficiency || "是，存在缺陷" : isRcmDefectAssessmentPending(result) ? "未提及，无法判断" : "否，未识别到缺陷"} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { deficiency: value, is_deficiency: Boolean(value.trim() && value.trim() !== "无" && value.trim() !== "否，未识别到缺陷") })} />
             </div>
           </article>
         );

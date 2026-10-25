@@ -3,7 +3,6 @@ import {
   ClipboardCheck,
   FileAudio2,
   FileSpreadsheet,
-  FileText,
   ShieldCheck,
 } from "lucide-react";
 
@@ -12,8 +11,7 @@ import { useAuditStore } from "../store";
 const steps = [
   { number: 1, title: "访谈录音", detail: "上传一段或多段录音", Icon: FileAudio2 },
   { number: 2, title: "转录校对", detail: "确认逐字稿与来源", Icon: ClipboardCheck },
-  { number: 3, title: "诊断 RCM", detail: "导入矩阵并分析", Icon: FileSpreadsheet },
-  { number: 4, title: "结果溯源", detail: "对话上下文与录音", Icon: FileText },
+  { number: 3, title: "诊断与溯源", detail: "诊断结论、访谈依据与上下文", Icon: FileSpreadsheet },
   { number: 5, title: "表格导出", detail: "预览并导出结果", Icon: FileSpreadsheet },
 ];
 
@@ -47,7 +45,7 @@ export default function StepHeader({
       </header>
 
       <nav aria-label="审计工作流步骤" className="border-b border-slate-200 bg-white">
-        <div className="mx-auto grid max-w-7xl grid-cols-2 gap-2 px-5 py-4 sm:grid-cols-5 sm:px-8">
+        <div className="mx-auto grid max-w-7xl grid-cols-2 gap-2 px-5 py-4 sm:grid-cols-4 sm:px-8">
           {steps.map(({ number, title, detail, Icon }) => {
             const active = currentStep === number;
             const complete = currentStep > number;
