@@ -7,6 +7,7 @@ import tempfile
 import threading
 import uuid
 from dataclasses import dataclass, field
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Annotated
 
@@ -24,7 +25,7 @@ from backend.llm_analyzer import (
     LLMAnalysisError,
     LLMConfigurationError,
     analyze_rcm,
-    validate_analysis_evidence,
+    sanitize_analysis_for_export,
 )
 from backend.rcm_workbook import export_workpaper, read_rcm_objectives
 from backend.rcm_history import parse_historical_rcm, read_rcm_objectives_from_csv
@@ -48,7 +49,47 @@ from backend.xfyun_voiceprint import (
     XfyunVoiceprintClient,
 )
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+LOG_DIR = Path(os.getenv("LOG_DIR", str(PROJECT_ROOT / "logs")))
+LOG_FILE = LOG_DIR / "backend.log"
+
+
+def _configure_logging() -> None:
+    level = os.getenv("LOG_LEVEL", "INFO").upper()
+    root = logging.getLogger()
+    if getattr(root, "_mta_file_handler", None) is not None:
+        return
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        logging.basicConfig(level=level)
+        return
+    root.setLevel(level)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    file_handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024))),
+        backupCount=int(os.getenv("LOG_BACKUP_COUNT", "5")),
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+    if not any(
+        isinstance(handler, logging.StreamHandler)
+        and not isinstance(handler, RotatingFileHandler)
+        for handler in root.handlers
+    ):
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        root.addHandler(stream_handler)
+    # Mark configured run so duplicate imports (e.g. in tests) do not add handlers again.
+    try:
+        setattr(root, "_mta_file_handler", file_handler)
+    except AttributeError:
+        pass
+
+
+_configure_logging()
 logger = logging.getLogger(__name__)
 
 MAX_AUDIO_BYTES = 500 * 1024 * 1024
@@ -509,7 +550,7 @@ async def preview_rcm(file: Annotated[UploadFile, File()]) -> RCMPreview:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.post("/transcribe", response_model=TranscriptResponse)
+@app.post("/transcribe",  response_model=TranscriptResponse)
 async def transcribe(file: Annotated[UploadFile, File()]) -> TranscriptResponse:
     audio_path = await _save_audio_upload(file)
     try:
@@ -717,8 +758,10 @@ async def export(
     content = _workbook_bytes(file.filename, await _read_upload(file, MAX_WORKBOOK_BYTES))
     try:
         parsed_analysis = RCMRootAnalysis.model_validate(json.loads(analysis))
-        validate_analysis_evidence(parsed_analysis, transcript)
-        workbook = export_workpaper(content, parsed_analysis)
+        sanitized_analysis, pending_issues = sanitize_analysis_for_export(
+            parsed_analysis, transcript
+        )
+        workbook = export_workpaper(content, sanitized_analysis, pending_issues)
     except (json.JSONDecodeError, ValidationError) as exc:
         raise HTTPException(status_code=422, detail=f"Invalid analysis payload: {exc}") from exc
     except LLMAnalysisError as exc:
@@ -729,5 +772,8 @@ async def export(
     return StreamingResponse(
         iter([workbook]),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="audit_workpaper.xlsx"'},
+        headers={
+            "Content-Disposition": 'attachment; filename="audit_workpaper.xlsx"',
+            "X-Pending-Review-Count": str(len(pending_issues)),
+        },
     )

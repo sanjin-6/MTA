@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Headphones,
@@ -8,6 +9,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import EvidenceOverrideControl from "./EvidenceOverrideControl";
 import type {
   AudioSourceUrl,
   EvidenceReference,
@@ -20,13 +22,35 @@ import {
   clampPlaybackTime,
   evidenceContext,
   formatTimestamp,
+  hasRcmClassification,
   isRcmDefectAssessmentPending,
+  rcmPendingLabel,
 } from "../workflow";
 
 function changeTypeClass(changeType: string | undefined): string {
   if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
   if (changeType === "状态修正") return "text-amber-700 bg-amber-50 border-amber-200";
   return "text-slate-600 bg-slate-50 border-slate-200";
+}
+
+function untraceableReason(result: RCMRowAnalysis | undefined): string {
+  if (!result) return "本轮访谈未涉及";
+  if (result.is_insufficient_evidence) return "待判断，无录音引用";
+  if (hasRcmClassification(result)) return "已归类，但无可回溯录音证据";
+  return "本轮访谈未涉及";
+}
+
+function pendingFieldHints(result: RCMRowAnalysis): { activities?: string; frequency?: string } {
+  const hasActivities = Boolean((result.current_control_activities ?? "").trim());
+  const hasFrequency = Boolean((result.control_frequency ?? "").trim());
+  if (!result.evidence.length || (hasActivities && hasFrequency)) return {};
+  if (!hasActivities && hasFrequency) {
+    return { activities: "本轮访谈只涉及控制频率，未抽到控制活动；补充后即可判定合规或缺陷。" };
+  }
+  if (hasActivities && !hasFrequency) {
+    return { frequency: "本轮访谈只涉及控制活动，未提及频率；补充后即可判定合规或缺陷。" };
+  }
+  return { activities: "本轮未抽到控制活动；可依据上方证据人工补写，系统不会自动推断。" };
 }
 
 function EvidenceContextCard({
@@ -197,6 +221,7 @@ function TraceableConclusion({
   audioSources,
   segments,
   speakerNames,
+  hint,
   onChange,
 }: {
   label: string;
@@ -205,6 +230,7 @@ function TraceableConclusion({
   audioSources: AudioSourceUrl[];
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
+  hint?: string;
   onChange: (value: string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -252,6 +278,7 @@ function TraceableConclusion({
           rows={Math.min(5, Math.max(2, value.split("\n").length))}
           className="mt-1.5 w-full resize-y rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs leading-5 text-slate-700 outline-none focus:border-blue-300 focus:ring-2 focus:ring-blue-100"
         />
+        {hint && <span className="mt-1 block text-[11px] leading-4 text-amber-700">{hint}</span>}
       </label>
       {hovered && canTrace && (
         <div
@@ -310,9 +337,15 @@ export default function StepFourTrace({
   onNext: () => void;
 }) {
   const results = (analysis?.results ?? []).filter((result) => result.evidence.length > 0 || result.validation_warning);
+  const resultById = new Map((analysis?.results ?? []).map((result) => [result.objective_no, result]));
+  const untraceableObjectives = objectives.filter(
+    (objective) => !results.some((result) => result.objective_no === objective.objective_no),
+  );
   const cardRefs = useRef(new Map<string, HTMLElement>());
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedObjectiveNo, setHighlightedObjectiveNo] = useState<string | null>(null);
+  const [expandedWarnings, setExpandedWarnings] = useState<Set<string>>(new Set());
+  const [showUntraceable, setShowUntraceable] = useState(false);
 
   useEffect(() => {
     if (!focusObjectiveNo) return;
@@ -338,12 +371,13 @@ export default function StepFourTrace({
         <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">RCM FINDINGS & EVIDENCE</p>
         <h2 className="mt-2 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">诊断结论与访谈依据</h2>
         <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">
-          悬停任意归类结论查看它关联的全部录音来源和前后完整对话上下文；可直接试听对应时间段。结论可编辑，也可删除不需要的整条控制目标，不要求逐项确认。
+          悬停任意归类结论查看它关联的全部录音来源和前后完整对话上下文；可直接试听对应时间段。结论可编辑，也可删除不需要的整条控制目标，不要求逐项确认。本轮没有录音证据的目标不在上方逐条展示，可在页面底部展开查看。
         </p>
       </div>
 
       {results.length ? results.map((result) => {
         const objective = objectives.find((item) => item.objective_no === result.objective_no);
+        const hints = pendingFieldHints(result);
         return (
           <article
             key={result.objective_no}
@@ -366,19 +400,21 @@ export default function StepFourTrace({
                   <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${
                     result.is_deficiency
                       ? "bg-rose-100 text-rose-800"
-                      : isRcmDefectAssessmentPending(result)
+                      : result.validation_warning && !result.manual_review_override
                         ? "bg-amber-100 text-amber-800"
-                        : "bg-emerald-100 text-emerald-800"
+                        : isRcmDefectAssessmentPending(result)
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-emerald-100 text-emerald-800"
                   }`}>
                     {result.is_deficiency
                       ? "识别到缺陷"
-                      : isRcmDefectAssessmentPending(result)
-                        ? result.is_insufficient_evidence
-                          ? "证据不足，状态未判定"
-                          : "频率未提及，未判断缺陷"
-                        : result.conclusion_status === "effective"
-                          ? "判定有效"
-                          : "未识别到明确缺陷"}
+                      : result.validation_warning && !result.manual_review_override
+                        ? "本轮未形成结论"
+                        : isRcmDefectAssessmentPending(result)
+                          ? rcmPendingLabel(result)
+                          : result.conclusion_status === "effective"
+                            ? "判定有效"
+                            : "未识别到明确缺陷"}
                   </span>
                   {result.is_ai_inferred && (
                     <span className="rounded-full bg-violet-50 px-2.5 py-1 text-[11px] font-bold text-violet-700">
@@ -412,43 +448,47 @@ export default function StepFourTrace({
                 <Trash2 size={14} />删除此条结论
               </button>
             </div>
-            {result.validation_warning && (
-              <div role="alert" className={`mx-5 mt-4 rounded-lg border px-4 py-3 text-xs leading-5 ${result.manual_review_override ? "border-violet-200 bg-violet-50 text-violet-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
-                <strong>{result.manual_review_override ? "已由人工复核放行，原始证据警告仍保留：" : "证据校验未通过，本条暂不能导出："}</strong> {result.validation_warning}
-                {!result.manual_review_override && <span className="mt-1 block">可先修正下方结论；如经人工核对后仍需保留，请填写审核说明并确认放行。该操作会在导出工作簿中留下审核记录。</span>}
-                {result.manual_review_override && <span className="mt-1 block">审核说明：{result.manual_review_note || "（未填写）"}</span>}
+            {result.evidence_review_warning && (
+              <div role="status" className="mx-5 mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900">
+                <strong>录音证据归属提示：</strong> {result.evidence_review_warning}
+                <p className="mt-1">同一段录音被多个控制目标引用时，系统已按关联性自动归属，无需人工确认；此处仅记录归属结果。</p>
               </div>
             )}
-            {result.validation_warning && !result.manual_review_override && (
-              <div className="mx-5 mt-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
-                <label className="block text-xs font-semibold text-slate-700">
-                  人工复核说明（必填）
-                  <textarea
-                    value={result.manual_review_note ?? ""}
-                    onChange={(event) => onUpdate(result.objective_no, { manual_review_note: event.target.value })}
-                    rows={2}
-                    className="mt-1 block w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-normal"
-                    placeholder="说明已核对哪些访谈内容，以及为何接受该证据校验警告"
-                  />
-                </label>
-                <button
-                  type="button"
-                  disabled={!result.manual_review_note?.trim()}
-                  onClick={() => {
-                    if (window.confirm(`确认已人工核对控制目标 ${result.objective_no} 的访谈内容，并允许其带警告导出？系统会在工作簿中记录本次放行。`)) {
-                      onUpdate(result.objective_no, { manual_review_override: true });
-                    }
-                  }}
-                  className="mt-3 rounded-lg border border-violet-300 bg-white px-3 py-2 text-xs font-semibold text-violet-800 hover:bg-violet-50 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  人工复核并允许导出
-                </button>
+            {result.validation_warning && (
+              <div className="mx-5 mt-4 rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-900">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <span className="inline-flex items-center gap-1 font-bold">
+                    <AlertTriangle size={13} />未通过证据校验
+                  </span>
+                  <span className="text-amber-800/90">本条结论未通过录音证据校验，已清空结论</span>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedWarnings((current) => {
+                      const next = new Set(current);
+                      if (next.has(result.objective_no)) next.delete(result.objective_no);
+                      else next.add(result.objective_no);
+                      return next;
+                    })}
+                    aria-expanded={expandedWarnings.has(result.objective_no)}
+                    className="font-semibold text-amber-900 underline decoration-amber-400 underline-offset-2 hover:text-amber-950"
+                  >
+                    {expandedWarnings.has(result.objective_no) ? "收起说明" : "查看说明"}
+                  </button>
+                  <span className="ml-auto flex items-center gap-2">
+                    <EvidenceOverrideControl result={result} onUpdate={onUpdate} />
+                  </span>
+                </div>
+                {expandedWarnings.has(result.objective_no) && (
+                  <p className="mt-2 leading-5">
+                    {result.validation_warning}。已抽取的控制活动、频率、走访记录与证据会保留并按“事实照写、结论留空”导出，不影响其他目标；如已人工回听录音或核对逐字稿，可补全结论后点击“标记证据充足”放行导出，复核说明会写入工作簿的隐藏复核记录页。
+                  </p>
+                )}
               </div>
             )}
             <div className="grid gap-4 px-5 py-5 md:grid-cols-3">
-              <TraceableConclusion label="实际控制活动" value={result.current_control_activities} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { current_control_activities: value })} />
-              <TraceableConclusion label="控制活动频率" value={result.control_frequency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { control_frequency: value })} />
-              <TraceableConclusion label="是否为缺陷" value={result.is_deficiency ? result.deficiency || "是，存在缺陷" : isRcmDefectAssessmentPending(result) ? "未提及，无法判断" : "否，未识别到缺陷"} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { deficiency: value, is_deficiency: Boolean(value.trim() && value.trim() !== "无" && value.trim() !== "否，未识别到缺陷") })} />
+              <TraceableConclusion label="实际控制活动" value={result.current_control_activities} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} hint={hints.activities} onChange={(value) => onUpdate(result.objective_no, { current_control_activities: value })} />
+              <TraceableConclusion label="控制活动频率" value={result.control_frequency} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} hint={hints.frequency} onChange={(value) => onUpdate(result.objective_no, { control_frequency: value })} />
+              <TraceableConclusion label="是否为缺陷" value={result.is_deficiency ? result.deficiency || "是，存在缺陷" : result.validation_warning && !result.manual_review_override ? "" : isRcmDefectAssessmentPending(result) ? rcmPendingLabel(result) : "否，未识别到缺陷"} evidence={result.evidence} audioSources={audioSources} segments={segments} speakerNames={speakerNames} onChange={(value) => onUpdate(result.objective_no, { deficiency: value, is_deficiency: Boolean(value.trim() && value.trim() !== "无" && value.trim() !== "否，未识别到缺陷") })} />
             </div>
           </article>
         );
@@ -456,6 +496,38 @@ export default function StepFourTrace({
         <section className="rounded-2xl border border-dashed border-slate-300 bg-white px-5 py-12 text-center">
           <h2 className="font-semibold text-slate-800">当前没有可溯源的归类结论</h2>
           <p className="mt-2 text-sm text-slate-500">可返回 RCM 诊断步骤重新分析，或继续查看表格导出页面。</p>
+        </section>
+      )}
+
+      {untraceableObjectives.length > 0 && (
+        <section className="rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <button
+            type="button"
+            onClick={() => setShowUntraceable((value) => !value)}
+            aria-expanded={showUntraceable}
+            className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left"
+          >
+            <span>
+              <span className="text-sm font-bold text-slate-800">没有可溯源内容的控制目标 · {untraceableObjectives.length} 项</span>
+              <span className="mt-1 block text-xs font-normal text-slate-500">
+                这些目标本轮没有录音证据或校验告警，因此不在上方逐条展示；导出时不会写入本轮新增内容，也不会删除原有内容。
+              </span>
+            </span>
+            <span className="shrink-0 text-xs font-semibold text-blue-700">{showUntraceable ? "收起" : "展开查看"}</span>
+          </button>
+          {showUntraceable && (
+            <ul className="space-y-2 border-t border-slate-100 px-5 py-4">
+              {untraceableObjectives.map((objective) => (
+                <li key={objective.objective_no} className="flex flex-wrap items-start gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs">
+                  <span className="shrink-0 font-bold text-blue-800">{objective.objective_no}</span>
+                  <span className="min-w-0 flex-1 leading-5 text-slate-700">{objective.control_objective}</span>
+                  <span className="shrink-0 font-semibold text-slate-500">
+                    {untraceableReason(resultById.get(objective.objective_no))}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       )}
 

@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useState, type RefObject } from "react";
 
-import type { AudioSourceUrl, SpeakerMatch, TranscriptSegment } from "../types";
+import type { AudioSourceUrl, SpeakerMatch, SpeakerRole, TranscriptSegment } from "../types";
 import { downloadTranscriptXlsx } from "../transcriptExport";
 import { filterTranscriptSegments, formatTimestamp } from "../workflow";
 
@@ -27,12 +27,14 @@ export default function StepTwoTranscript({
   audioElementRef,
   segments,
   speakerNames,
+  speakerRoles,
   speakerMatches,
   disabled,
   correctionDisabled,
   correcting,
   correctionNotice,
   onSpeakerChange,
+  onSpeakerRoleChange,
   onEdit,
   onCorrect,
   onSourceChange,
@@ -45,12 +47,14 @@ export default function StepTwoTranscript({
   audioElementRef: RefObject<HTMLAudioElement | null>;
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
+  speakerRoles: Record<string, SpeakerRole>;
   speakerMatches: SpeakerMatch[];
   disabled: boolean;
   correctionDisabled: boolean;
   correcting: boolean;
   correctionNotice: string;
   onSpeakerChange: (speakerId: string, name: string) => void;
+  onSpeakerRoleChange: (speakerId: string, role: SpeakerRole | null) => void;
   onEdit: (index: number, text: string) => void;
   onCorrect: () => void;
   onSourceChange: (sourceId: string) => void;
@@ -116,6 +120,20 @@ export default function StepTwoTranscript({
                     >
                       {!options.includes(selected) && <option value={selected}>{selected}</option>}
                       {options.map((name) => <option key={name} value={name}>{name}</option>)}
+                    </select>
+                    <select
+                      aria-label={`${speakerId}访谈角色`}
+                      value={speakerRoles[speakerId] ?? ""}
+                      disabled={disabled}
+                      onChange={(event) => onSpeakerRoleChange(
+                        speakerId,
+                        event.target.value ? event.target.value as SpeakerRole : null,
+                      )}
+                      className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:ring-2 focus:ring-blue-300"
+                    >
+                      <option value="">未指定角色</option>
+                      <option value="interviewer">访谈人（通常为审计人员）</option>
+                      <option value="interviewee">被访谈人（提供控制执行情况）</option>
                     </select>
                     {candidate && (
                       <div className="mt-2 rounded-md border border-violet-200 bg-violet-50 px-2.5 py-2">

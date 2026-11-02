@@ -32,6 +32,7 @@ import {
   formatTimestamp,
   hasRcmClassification,
   isRcmDefectAssessmentPending,
+  rcmPendingLabel,
   summarizeRcm,
   type RcmStatusFilter,
 } from "../workflow";
@@ -227,7 +228,6 @@ export default function StepThreeRcm({
   const [statusFilter, setStatusFilter] = useState<RcmStatusFilter>("all");
   const summary = summarizeRcm(objectives, results);
   const coveredObjectives = new Set(results.filter((result) => result.evidence.length > 0).map((result) => result.objective_no)).size;
-  const notMentionedObjectives = Math.max(0, objectives.length - coveredObjectives);
   const resultById = new Map(results.map((result) => [result.objective_no, result]));
   const visibleObjectives = filterRcmObjectives(
     objectives.filter((objective) => {
@@ -265,28 +265,78 @@ export default function StepThreeRcm({
           { label: "已诊断完成", value: `${summary.diagnosed} / ${summary.total}`, icon: CheckCircle2, tone: "text-blue-700", tile: "bg-blue-50 text-blue-700" },
           { label: "合规有效数", value: summary.compliant, icon: CheckCircle2, tone: "text-emerald-700", tile: "bg-emerald-50 text-emerald-700" },
           { label: "存在缺陷 / 风险数", value: summary.risks, icon: AlertTriangle, tone: "text-rose-700", tile: "bg-rose-50 text-rose-700" },
-          { label: "访谈涉及控制目标", value: analysis ? `${coveredObjectives} / ${summary.total}` : "—", icon: Headphones, tone: "text-indigo-700", tile: "bg-indigo-50 text-indigo-700" },
-          { label: "访谈未涉及", value: analysis ? notMentionedObjectives : "—", icon: Circle, tone: "text-slate-600", tile: "bg-slate-100 text-slate-600" },
-        ].map(({ label, value, icon: Icon, tone, tile }) => (
+          {
+            label: "未形成结论",
+            value: summary.blocked,
+            icon: Clock3,
+            tone: summary.blocked ? "text-amber-700" : "text-slate-600",
+            tile: "bg-amber-50 text-amber-700",
+            note: summary.overridden ? `已人工确认证据充足 ${summary.overridden} 项` : "证据未通过校验，可人工复核",
+          },
+          {
+            label: "访谈涉及 / 未涉及",
+            value: analysis ? `${coveredObjectives} / ${summary.notMentioned}` : "—",
+            icon: Headphones,
+            tone: "text-indigo-700",
+            tile: "bg-indigo-50 text-indigo-700",
+            note: analysis
+              ? summary.awaiting
+                ? summary.awaitingCompleteFacts
+                  ? `其中待判断 ${summary.awaiting} 项（含 ${summary.awaitingCompleteFacts} 项事实齐全待定性）`
+                  : `其中待判断 ${summary.awaiting} 项（仅涉及活动或频率之一）`
+                : "按本轮诊断结果统计"
+              : "待诊断",
+          },
+        ].map(({ label, value, icon: Icon, tone, tile, note }) => (
           <article key={label} className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-500">{label}</span>
               <span className={`grid h-8 w-8 place-items-center rounded-lg ${tile}`}><Icon size={16} /></span>
             </div>
             <p className={`mt-2 text-2xl font-bold tabular-nums ${tone}`}>{value}</p>
+            {note && <p className="mt-1 text-[11px] leading-4 text-slate-500">{note}</p>}
           </article>
         ))}
       </section>
 
-      {!!results.filter((result) => result.validation_warning).length && (
-        <section role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          <h2 className="font-bold">部分诊断结论未通过证据校验</h2>
-          <p className="mt-1 text-xs leading-5">这些结论暂不能导出。请在下方找到对应控制目标查看具体原因；修正逐字稿后重新诊断。仅编辑结论文字不会解除证据校验。</p>
-          <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-            {results.filter((result) => result.validation_warning).map((result) => (
-              <li key={result.objective_no}>控制目标 {result.objective_no}</li>
+      {!!results.filter((result) => result.evidence_review_warning).length && (
+        <section role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <h2 className="font-bold">录音证据归属提示</h2>
+          <p className="mt-1 text-xs leading-5">同一段录音被多个控制目标引用时，系统按关联性自动归属给其中一个目标（并列时取编号在前者），无需人工确认。</p>
+          <ul className="mt-2 space-y-1 text-xs">
+            {results.filter((result) => result.evidence_review_warning).map((result) => (
+              <li key={result.objective_no}>控制目标 {result.objective_no}：{result.evidence_review_warning}</li>
             ))}
           </ul>
+        </section>
+      )}
+
+      {!!results.filter((result) => result.validation_warning && !result.manual_review_override).length && (
+        <section role="status" className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-sm text-amber-900">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 className="font-bold">结论未通过校验 · {summary.blocked} 项</h2>
+            <p className="text-xs leading-5 text-amber-800/90">相关结论已清空、事实与证据保留，导出时按“事实照写、结论留空”处理并列入待复核清单；可在溯源页人工复核后标记证据充足再导出。</p>
+          </div>
+          <ul className="mt-2 flex flex-wrap gap-2 text-xs">
+            {results.filter((result) => result.validation_warning && !result.manual_review_override).map((result) => (
+              <li key={result.objective_no}>
+                <button
+                  type="button"
+                  onClick={() => onViewTrace(result.objective_no)}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2 py-1 font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  <ExternalLink size={12} />目标 {result.objective_no}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {!!summary.overridden && (
+        <section role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900">
+          <strong>已人工确认证据充足：{summary.overridden} 项。</strong>
+          <span className="ml-1 text-emerald-800/90">这些目标将随本轮结果导出，复核说明会写入工作簿的隐藏复核记录页。</span>
         </section>
       )}
 
@@ -432,7 +482,7 @@ export default function StepThreeRcm({
               <option value="diagnosed">已诊断</option>
               <option value="compliant">合规有效</option>
               <option value="risk">存在缺陷 / 风险</option>
-              <option value="unassessed">待判断（访谈未提及频率）</option>
+              <option value="unassessed">待判断（仅涉及活动或频率之一）</option>
               <option value="pending">待诊断</option>
             </select>
           </label>
@@ -459,6 +509,9 @@ export default function StepThreeRcm({
                       <td className="px-3 py-4 font-bold text-blue-800">{objective.objective_no}</td>
                       <td className="px-3 py-4">
                         <p className="font-semibold leading-5 text-slate-800">{objective.control_objective}</p>
+                        {objective.category && (
+                          <p className="mt-1 inline-flex rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-800">大类：{objective.category}</p>
+                        )}
                         {objective.key_procedure && <p className="mt-1 text-xs leading-5 text-slate-500">{objective.key_procedure}</p>}
                       </td>
                       <td className="px-3 py-3">
@@ -485,7 +538,7 @@ export default function StepThreeRcm({
                         ) : result && classified && isRcmDefectAssessmentPending(result) ? (
                           <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-semibold leading-4 text-amber-800">
                             <Clock3 size={13} className="shrink-0" />
-                            {result.is_insufficient_evidence ? "证据不足，状态未判定" : "频率未提及，未判断缺陷"}
+                            {rcmPendingLabel(result)}
                           </span>
                         ) : result && classified ? (
                           <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-bold ${result.is_deficiency ? "bg-rose-50 text-rose-700" : "bg-emerald-50 text-emerald-700"}`}>
@@ -495,6 +548,11 @@ export default function StepThreeRcm({
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-500">
                             <Circle size={12} />{analysis ? "无证据，未归类" : "待诊断"}
+                          </span>
+                        )}
+                        {result?.evidence_review_warning && (
+                          <span className="mt-1 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-800">
+                            <AlertTriangle size={13} />证据归属提示
                           </span>
                         )}
                         {result?.is_ai_inferred && (

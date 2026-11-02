@@ -3,6 +3,7 @@ export interface RCMObjective {
   control_objective: string;
   key_procedure: string;
   worksheet_row: number;
+  category?: string;
 }
 
 export interface TranscriptSegment {
@@ -14,6 +15,8 @@ export interface TranscriptSegment {
   source_name?: string;
   speaker_label?: string;
 }
+
+export type SpeakerRole = "interviewer" | "interviewee";
 
 export interface AudioSource {
   source_id: string;
@@ -61,6 +64,7 @@ export interface RCMRowAnalysis {
   reference: string;
   evidence: EvidenceReference[];
   validation_warning?: string;
+  evidence_review_warning?: string;
   manual_review_override?: boolean;
   manual_review_note?: string;
 }
@@ -72,6 +76,7 @@ export interface EvidenceReference {
   end: number;
   speaker?: string;
   quote?: string;
+  shared_objectives?: string[];
 }
 
 export interface RCMRootAnalysis {

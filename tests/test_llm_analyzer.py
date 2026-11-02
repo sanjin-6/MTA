@@ -1,4 +1,5 @@
 import threading
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import httpx
@@ -10,11 +11,15 @@ from backend.llm_analyzer import (
     LLMAnalysisError,
     LLMConfigurationError,
     _build_analysis_prompt,
+    _canonicalize_analysis_evidence,
     _client_settings,
     _merge_change_type,
     _merge_analysis_rows,
+    _repair_diagnosis_contract,
+    _resolve_shared_evidence,
     _validate_analysis,
     analyze_rcm,
+    sanitize_analysis_for_export,
 )
 from backend.schemas import (
     EvidenceReference,
@@ -50,6 +55,113 @@ def _result(objective_no: str) -> RCMRowAnalysis:
         is_deficiency=False,
         reference="",
     )
+
+
+def test_shared_evidence_is_assigned_to_one_objective() -> None:
+    evidence = EvidenceReference(
+        source_id="audio-1",
+        source_name="interview.wav",
+        start=10,
+        end=15,
+        speaker="被访谈人",
+        quote="每月由财务经理复核银行对账单",
+    )
+    objectives = [
+        RCMObjective(
+            objective_no="RCM-1",
+            control_objective="每月复核银行对账单",
+            key_procedure="银行对账",
+            worksheet_row=2,
+        ),
+        RCMObjective(
+            objective_no="RCM-2",
+            control_objective="印章保管登记",
+            key_procedure="印章管理",
+            worksheet_row=3,
+        ),
+    ]
+    first = _result("RCM-1").model_copy(
+        update={"current_control_activities": "每月复核银行对账单"}
+    )
+    second = _result("RCM-2").model_copy(
+        update={"current_control_activities": "每月复核银行对账单"}
+    )
+    first.evidence = [evidence.model_copy(deep=True)]
+    second.evidence = [evidence.model_copy(deep=True)]
+
+    result = _resolve_shared_evidence(
+        RCMRootAnalysis(results=[first, second]), objectives, ""
+    )
+
+    assert result.results[0].evidence[0].shared_objectives == []
+    assert result.results[0].evidence_review_warning == ""
+    assert result.results[1].evidence == []
+    assert "关联性更强" in result.results[1].evidence_review_warning
+
+
+def test_identical_objective_text_ties_resolve_deterministically() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no="2",
+            control_objective="内部控制",
+            key_procedure="内部控制",
+            worksheet_row=3,
+        ),
+        RCMObjective(
+            objective_no="1",
+            control_objective="内部控制",
+            key_procedure="内部控制",
+            worksheet_row=2,
+        ),
+    ]
+    shared = EvidenceReference(
+        source_id="audio-1", start=1, end=6, speaker="A", quote="相关内容"
+    )
+    first = _result("1").model_copy(
+        update={"current_control_activities": "相关", "evidence": [shared.model_copy(deep=True)]}
+    )
+    second = _result("2").model_copy(
+        update={"current_control_activities": "相关", "evidence": [shared.model_copy(deep=True)]}
+    )
+
+    resolved = _resolve_shared_evidence(
+        RCMRootAnalysis(results=[first, second]), objectives, ""
+    )
+
+    kept = [row for row in resolved.results if row.evidence]
+    assert [row.objective_no for row in kept] == ["1"]
+    assert resolved.results[1].evidence == []
+    assert "关联性更强" in resolved.results[1].evidence_review_warning
+
+
+def test_distinct_evidence_is_left_untouched() -> None:
+    objectives = [
+        RCMObjective(
+            objective_no="RCM-1",
+            control_objective="每月复核银行对账单",
+            key_procedure="银行对账",
+            worksheet_row=2,
+        ),
+        RCMObjective(
+            objective_no="RCM-2",
+            control_objective="印章保管登记",
+            key_procedure="印章管理",
+            worksheet_row=3,
+        ),
+    ]
+    first = _result("RCM-1")
+    second = _result("RCM-2")
+    first.evidence = [EvidenceReference(source_id="audio-1", start=1, end=2)]
+    second.evidence = [EvidenceReference(source_id="audio-1", start=4, end=5)]
+
+    result = _resolve_shared_evidence(
+        RCMRootAnalysis(results=[first, second]), objectives, ""
+    )
+
+    assert len(result.results[0].evidence) == 1
+    assert len(result.results[1].evidence) == 1
+    assert not result.results[0].evidence_review_warning
+    assert not result.results[1].evidence_review_warning
 
 
 class _FakeCompletionStream:
@@ -205,6 +317,115 @@ def test_binds_evidence_filename_to_its_source_identifier() -> None:
     assert validated.results[0].evidence[0].source_name == "actual.wav"
 
 
+def test_traditional_quote_matches_simplified_transcript() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="每月完成对账",
+        key_procedure="",
+        worksheet_row=2,
+    )
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "conclusion_status": "effective",
+                    "current_control_activities": "每月完成对账",
+                    "control_frequency": "每月",
+                    "source_quote_snippets": ["每月完成对账"],
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=2,
+                            end=4,
+                            speaker="A",
+                            quote="每月完成對賬",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(
+        analysis,
+        [objective],
+        "[source_id=recording-1; file=actual.wav] "
+        "[00:00:01-00:00:05] A: 每月完成对账",
+    )
+
+    assert validated.results[0].evidence[0].quote == "每月完成對賬"
+
+
+def test_insufficient_row_without_evidence_keeps_extracted_facts() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="每月完成对账",
+        key_procedure="",
+        worksheet_row=2,
+    )
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "is_insufficient_evidence": True,
+                    "current_control_activities": "受访者仅提及由财务复核",
+                    "control_frequency": "",
+                    "source_quote_snippets": [],
+                    "evidence": [],
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(analysis, [objective], "短逐字稿")
+
+    row = validated.results[0]
+    assert row.is_insufficient_evidence is True
+    assert row.current_control_activities == "受访者仅提及由财务复核"
+    assert row.conclusion_status is None
+
+
+def test_insufficient_row_drops_unverifiable_evidence_and_keeps_facts() -> None:
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="每月完成对账",
+        key_procedure="",
+        worksheet_row=2,
+    )
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "is_insufficient_evidence": True,
+                    "current_control_activities": "受访者仅提及由财务复核",
+                    "source_quote_snippets": ["仅提及由财务复核"],
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=2,
+                            end=4,
+                            speaker="A",
+                            quote="这段引文在逐字稿里根本不存在",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(
+        analysis,
+        [objective],
+        "[source_id=recording-1; file=actual.wav] "
+        "[00:00:01-00:00:05] A: 仅提及由财务复核",
+    )
+
+    row = validated.results[0]
+    assert row.is_insufficient_evidence is True
+    assert row.current_control_activities == "受访者仅提及由财务复核"
+    assert row.evidence == []
+
+
 def test_rejects_quote_not_found_in_the_referenced_transcript_interval() -> None:
     objective = _objective("1")
     analysis = RCMRootAnalysis(
@@ -232,6 +453,385 @@ def test_rejects_quote_not_found_in_the_referenced_transcript_interval() -> None
             "[source_id=recording-1; file=interview.wav] "
             "[00:00:01-00:00:05] A: 每月完成对账",
         )
+
+
+def _two_line_transcript() -> str:
+    return (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:06] 张三（被访谈人）: 我们每个月都会核对银行余额。\n"
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:06-00:00:12] 张三（被访谈人）: 核对完之后由财务经理签字确认。\n"
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:40-00:00:45] 张三（被访谈人）: 印章放在财务室的保险柜里。"
+    )
+
+
+def test_accepts_quote_that_spans_consecutive_transcript_lines() -> None:
+    objective = _objective("1")
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每月完成对账",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=12,
+                            quote="我们每个月都会核对银行余额。核对完之后由财务经理签字确认",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(analysis, [objective], _two_line_transcript())
+
+    assert validated.results[0].evidence[0].quote
+
+
+def test_accepts_quote_prefixed_with_speaker_label() -> None:
+    objective = _objective("1")
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每月完成对账",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=6,
+                            quote="张三（被访谈人）: 我们每个月都会核对银行余额",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    validated = _validate_analysis(analysis, [objective], _two_line_transcript())
+
+    assert validated.results[0].evidence[0].quote
+
+
+def test_rejects_quote_taken_from_an_unrelated_time_range() -> None:
+    objective = _objective("1")
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每月完成对账",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=6,
+                            quote="印章放在财务室的保险柜里",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    with pytest.raises(LLMAnalysisError, match="outside the evidence time range"):
+        _validate_analysis(analysis, [objective], _two_line_transcript())
+
+
+def test_semantic_summary_keeps_a_quote_spanning_several_lines() -> None:
+    summary = InterviewSemanticSummary(
+        facts=[
+            InterviewFact(
+                summary="每月核对银行余额并由财务经理签字",
+                evidence=[
+                    EvidenceReference(
+                        source_id="recording-1",
+                        start=1,
+                        end=12,
+                        quote="我们每个月都会核对银行余额。核对完之后由财务经理签字确认",
+                    )
+                ],
+            )
+        ]
+    )
+
+    canonical = llm_analyzer._canonicalize_semantic_evidence(
+        summary, _two_line_transcript()
+    )
+
+    assert len(canonical.facts) == 1
+    evidence = canonical.facts[0].evidence[0]
+    assert "我们每个月都会核对银行余额" in evidence.quote
+    assert "核对完之后由财务经理签字确认" in evidence.quote
+    assert evidence.start == 1
+    assert evidence.end == 12
+
+
+def test_shared_evidence_is_assigned_to_the_most_relevant_objective() -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:06] 张三（被访谈人）: 我们每个月都会核对银行余额。\n"
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:20-00:00:25] 张三（被访谈人）: 印章平时锁在财务室的柜子里。"
+    )
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="每月核对银行账户余额",
+            key_procedure="银行账户管理",
+            worksheet_row=2,
+            category="资金管理",
+        ),
+        RCMObjective(
+            objective_no="2",
+            control_objective="印章保管与使用登记",
+            key_procedure="印章管理",
+            worksheet_row=3,
+            category="资金管理",
+        ),
+    ]
+    shared = EvidenceReference(
+        source_id="recording-1",
+        source_name="interview.wav",
+        start=1,
+        end=6,
+        speaker="张三",
+        quote="我们每个月都会核对银行余额",
+    )
+    bank = _result("1").model_copy(
+        update={
+            "current_control_activities": "每月核对银行余额",
+            "evidence": [shared.model_copy(deep=True)],
+        }
+    )
+    seal = _result("2").model_copy(
+        update={
+            "current_control_activities": "每月核对银行余额",
+            "evidence": [shared.model_copy(deep=True)],
+        }
+    )
+
+    resolved = _resolve_shared_evidence(
+        RCMRootAnalysis(results=[bank, seal]), objectives, transcript
+    )
+
+    bank_row, seal_row = resolved.results
+    assert len(bank_row.evidence) == 1
+    assert bank_row.evidence[0].shared_objectives == []
+    assert bank_row.evidence_review_warning == ""
+    assert seal_row.evidence == []
+    assert seal_row.validation_warning == ""
+    assert "关联性更强" in seal_row.evidence_review_warning
+    assert seal_row.current_control_activities == ""
+
+
+def test_paraphrased_evidence_quote_is_realigned_to_the_transcript() -> None:
+    objective = _objective("1")
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每月完成对账",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=6,
+                            quote="每个月财务都会核对一次银行账户余额",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    realigned = _canonicalize_analysis_evidence(analysis, _two_line_transcript())
+    evidence = realigned.results[0].evidence[0]
+
+    assert evidence.quote == "我们每个月都会核对银行余额。"
+    assert evidence.speaker == "张三（被访谈人）"
+    _validate_analysis(realigned, [objective], _two_line_transcript())
+
+
+def test_quote_with_wrong_timestamps_is_realigned_from_full_transcript() -> None:
+    objective = _objective("1")
+    filler = "".join(
+        "[source_id=recording-1; file=interview.wav] "
+        f"[00:00:{10 + index:02d}-00:00:{11 + index:02d}] 张三（被访谈人）: 第{index}句闲聊内容。\n"
+        for index in range(1, 7)
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:06] 张三（被访谈人）: 我们每个月都会核对银行余额。\n"
+        + filler
+        + "[source_id=recording-1; file=interview.wav] "
+        "[00:01:40-00:01:45] 李四（被访谈人）: 采购申请由部门经理审批后交财务复核。"
+    )
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "采购申请由部门经理审批后交财务复核",
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=6,
+                            quote="采购申请需要先由部门经理审批，然后才交给财务复核",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    realigned = _canonicalize_analysis_evidence(analysis, transcript)
+    evidence = realigned.results[0].evidence[0]
+
+    assert evidence.quote == "采购申请由部门经理审批后交财务复核。"
+    assert evidence.start == 100
+    assert evidence.end == 105
+    _validate_analysis(realigned, [objective], transcript)
+
+
+def test_repair_hints_quote_candidate_transcript_lines() -> None:
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=6,
+                            quote="每个月财务都核对一次账户",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    hints = llm_analyzer._repair_hints(
+        analysis,
+        {"1": ["quoted text does not match the transcript"]},
+        _two_line_transcript(),
+    )
+
+    assert "目标 1" in hints
+    assert "我们每个月都会核对银行余额" in hints
+
+
+def test_diagnosis_contract_is_repaired_instead_of_discarding_the_finding() -> None:
+    objective = _objective("1")
+    evidence = EvidenceReference(
+        source_id="recording-1",
+        start=1,
+        end=6,
+        speaker="张三",
+        quote="我们每个月都会核对银行余额",
+    )
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "conclusion_status": "deficient",
+                    "is_deficiency": False,
+                    "is_insufficient_evidence": True,
+                    "control_gap": "未见财务经理签字确认",
+                    "source_quote_snippets": ["每个月财务都会核对一次银行账户余额"],
+                    "evidence": [evidence],
+                }
+            )
+        ]
+    )
+
+    repaired = _repair_diagnosis_contract(analysis)
+    validated = _validate_analysis(repaired, [objective], _two_line_transcript())
+
+    row = validated.results[0]
+    assert row.conclusion_status == "deficient"
+    assert row.is_deficiency is True
+    assert row.is_insufficient_evidence is False
+    assert row.defects_identified == "未见财务经理签字确认"
+    assert row.source_quote_snippets == ["我们每个月都会核对银行余额"]
+    assert not row.validation_warning
+
+
+def test_analyze_rcm_assigns_shared_evidence_to_the_best_objective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:06] 张三（被访谈人）: 我们每个月都会核对银行余额。"
+    )
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="每月核对银行账户余额",
+            key_procedure="银行账户管理",
+            worksheet_row=2,
+            category="资金管理",
+        ),
+        RCMObjective(
+            objective_no="2",
+            control_objective="印章保管与使用登记",
+            key_procedure="印章管理",
+            worksheet_row=3,
+            category="资金管理",
+        ),
+    ]
+    shared_evidence = {
+        "source_id": "recording-1",
+        "source_name": "interview.wav",
+        "start": 1,
+        "end": 6,
+        "speaker": "张三",
+        "quote": "我们每个月都会核对银行余额",
+    }
+    response = {
+        "results": [
+            {
+                **_result("1").model_dump(mode="json"),
+                "control_objective": "每月核对银行账户余额",
+                "current_control_activities": "每月核对银行余额",
+                "evidence": [dict(shared_evidence)],
+            },
+            {
+                **_result("2").model_dump(mode="json"),
+                "control_objective": "印章保管与使用登记",
+                "current_control_activities": "每月核对银行余额",
+                "evidence": [dict(shared_evidence)],
+            },
+        ]
+    }
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **request: _FakeCompletionStream(
+                        llm_analyzer.json.dumps(response, ensure_ascii=False)
+                    )
+                )
+            )
+        ),
+    )
+
+    analysis = analyze_rcm(objectives, transcript)
+
+    bank_row, seal_row = analysis.results
+    assert len(bank_row.evidence) == 1
+    assert bank_row.evidence_review_warning == ""
+    assert seal_row.evidence == []
+    assert seal_row.current_control_activities == ""
+    assert seal_row.validation_warning == ""
+    assert "关联性更强" in seal_row.evidence_review_warning
 
 
 def test_rejects_classified_findings_without_playable_evidence() -> None:
@@ -323,6 +923,48 @@ def test_merge_does_not_judge_deficiency_when_interview_frequency_is_unknown() -
     assert merged.updated_status == ""
     assert merged.change_type == ""
     assert len(merged.evidence) == 1
+
+
+def test_cleared_chunk_does_not_warn_when_another_chunk_concluded() -> None:
+    cleared = RCMRowAnalysis(
+        objective_no="1",
+        current_control_activities="",
+        control_frequency="",
+        walkthrough_document="",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        validation_warning="该目标结论未通过录音证据或状态校验，本轮未形成可用结论",
+    )
+    conclusion = _evidence_row(_objective("1"), 1, "采购申请由经理审批。")
+
+    merged = _merge_analysis_rows(_objective("1"), [cleared, conclusion])
+
+    assert merged.current_control_activities == "采购申请由经理审批。"
+    assert merged.validation_warning == ""
+    assert merged.evidence
+
+
+def test_cleared_chunk_keeps_its_warning_when_nothing_else_concluded() -> None:
+    cleared = RCMRowAnalysis(
+        objective_no="1",
+        current_control_activities="",
+        control_frequency="",
+        walkthrough_document="",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        validation_warning="该目标结论未通过录音证据或状态校验，本轮未形成可用结论",
+    )
+
+    merged = _merge_analysis_rows(_objective("1"), [cleared])
+
+    assert merged.current_control_activities == ""
+    assert merged.validation_warning == (
+        "该目标结论未通过录音证据或状态校验，本轮未形成可用结论"
+    )
 
 
 def test_rejects_classified_findings_without_a_transcript() -> None:
@@ -435,7 +1077,7 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert captured["client"] == {
         "api_key": "test-key",
         "base_url": "https://example.test/v1",
-        "timeout": 180,
+        "timeout": 300,
         "max_retries": 0,
     }
     assert [percent for percent, _ in progress] == [10, 20, 35, 85]
@@ -448,8 +1090,8 @@ def test_qwen_analysis_uses_json_object_and_validates_response(
     assert '"is_deficiency":false' in captured["messages"][1]["content"]
     assert '"source_name":"file name from transcript"' in captured["messages"][1]["content"]
     assert "访谈逐字稿" in captured["messages"][1]["content"]
-    assert "只有相关原话确实过于含糊、无法形成合理判断时" in captured["messages"][1]["content"]
-    assert "频率未提及本身不能决定有效或缺陷" in captured["messages"][1]["content"]
+    assert "三态判定" in captured["messages"][1]["content"]
+    assert "只涉及其中一个" in captured["messages"][1]["content"]
     assert "不要求每个字段各自对应专属" in captured["messages"][1]["content"]
     assert "没有适用内容时使用空字串" in captured["messages"][1]["content"]
     assert "恰好输出 1 条结果" in captured["messages"][1]["content"]
@@ -701,24 +1343,166 @@ def test_clears_unsupported_findings_after_evidence_repair(
         warning_callback=warnings.append,
     )
 
-    assert calls == 2
+    assert calls == 3
     result = analysis.results[0]
-    assert result.current_control_activities == ""
-    assert result.control_frequency == ""
-    assert result.walkthrough_document == ""
+    assert result.current_control_activities == "每月完成审批"
+    assert result.control_frequency == "每月"
+    assert result.walkthrough_document == "已完成审批"
     assert result.control_gap == ""
     assert result.deficiency == ""
     assert result.is_deficiency is False
     assert result.updated_status == ""
     assert result.change_type == ""
-    assert result.reference == ""
+    assert result.reference == "00:00:01-00:00:05"
     assert result.evidence == []
-    assert result.validation_warning == (
+    assert result.is_insufficient_evidence is True
+    assert result.validation_warning.startswith(
         "该目标结论未通过录音证据或状态校验，本轮未形成可用结论"
     )
+    assert "已保留已抽取的事实与证据" in result.validation_warning
     assert len(warnings) == 1
     assert "该目标结论未通过录音证据或状态校验，本轮未形成可用结论" in warnings[0]
     assert warnings[0].endswith("1")
+
+
+def test_conclusion_without_frequency_is_downgraded_to_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] 张三（被访谈人）: 每月完成审批。"
+    )
+    response = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "conclusion_status": "effective",
+                    "current_control_activities": "每月完成审批",
+                    "walkthrough_document": "访谈确认已执行审批",
+                    "updated_status": "合规",
+                    "source_quote_snippets": ["每月完成审批。"],
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=5,
+                            speaker="张三（被访谈人）",
+                            quote="每月完成审批。",
+                        )
+                    ],
+                }
+            )
+        ]
+    ).model_dump_json()
+    calls = 0
+    warnings: list[str] = []
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return _FakeCompletionStream(response)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([objective], transcript, warning_callback=warnings.append)
+
+    assert calls == 3
+    result = analysis.results[0]
+    assert result.conclusion_status is None
+    assert result.is_insufficient_evidence is True
+    assert result.current_control_activities == "每月完成审批"
+    assert result.control_frequency == ""
+    assert result.updated_status == ""
+    assert result.is_deficiency is False
+    assert result.validation_warning == ""
+    assert len(result.evidence) == 1
+    assert result.source_quote_snippets == ["每月完成审批。"]
+    assert len(warnings) == 1
+    assert "已降级为待判断" in warnings[0]
+    assert warnings[0].endswith("1")
+
+
+def test_undecided_objective_with_complete_facts_stays_pending_after_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objective = RCMObjective(
+        objective_no="1",
+        control_objective="审批控制",
+        key_procedure="检查审批记录",
+        worksheet_row=2,
+    )
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] 张三（被访谈人）: 每周抽检一次，检查表留档。"
+    )
+    response = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "current_control_activities": "每周抽检并留档检查表",
+                    "control_frequency": "每周",
+                    "is_insufficient_evidence": True,
+                    "source_quote_snippets": ["每周抽检一次，检查表留档。"],
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=5,
+                            speaker="张三（被访谈人）",
+                            quote="每周抽检一次，检查表留档。",
+                        )
+                    ],
+                }
+            )
+        ]
+    ).model_dump_json()
+    calls = 0
+    warnings: list[str] = []
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return _FakeCompletionStream(response)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analysis = analyze_rcm([objective], transcript, warning_callback=warnings.append)
+
+    assert calls == 3
+    result = analysis.results[0]
+    assert result.conclusion_status is None
+    assert result.is_insufficient_evidence is True
+    assert result.current_control_activities == "每周抽检并留档检查表"
+    assert result.control_frequency == "每周"
+    assert result.validation_warning == ""
+    assert len(result.evidence) == 1
+    assert any("待定性" in message for message in warnings)
 
 
 def test_history_only_analysis_does_not_create_classification_without_recording(
@@ -771,7 +1555,7 @@ def test_history_only_analysis_does_not_create_classification_without_recording(
     )
 
     result = analysis.results[0]
-    assert calls == 2
+    assert calls == 3
     assert result.historical_status == "合规"
     assert result.updated_status == ""
     assert result.change_type == ""
@@ -824,7 +1608,7 @@ def test_openai_analysis_keeps_structured_outputs(
     assert analysis == expected
     assert captured["client"] == {
         "api_key": "test-openai-key",
-        "timeout": 180,
+        "timeout": 300,
         "max_retries": 0,
     }
     assert captured["model"] == "gpt-4o-test"
@@ -844,13 +1628,16 @@ def test_qwen_analysis_timeout_returns_actionable_error(
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
-    captured: dict[str, object] = {}
+    monkeypatch.delenv("LLM_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("LLM_TIMEOUT_ESCALATION", raising=False)
+    monkeypatch.delenv("LLM_TIMEOUT_RETRY_ATTEMPTS", raising=False)
+    client_timeouts: list[object] = []
 
     def fail_request(**kwargs: object) -> object:
         raise APITimeoutError(request=httpx.Request("POST", "https://example.test"))
 
     def fake_openai(**kwargs: object) -> object:
-        captured.update(kwargs)
+        client_timeouts.append(kwargs.get("timeout"))
         return SimpleNamespace(
             chat=SimpleNamespace(
                 completions=SimpleNamespace(create=fail_request)
@@ -865,12 +1652,68 @@ def test_qwen_analysis_timeout_returns_actionable_error(
         worksheet_row=2,
     )
 
-    with pytest.raises(LLMAnalysisError, match="180 秒") as exc_info:
+    with pytest.raises(LLMAnalysisError, match="450 秒") as exc_info:
         analyze_rcm([objective], "访谈逐字稿")
 
-    assert captured["timeout"] == 180
-    assert captured["max_retries"] == 0
-    assert "系统已自动拆分较长访谈" in str(exc_info.value)
+    assert client_timeouts == [300, 450]
+    assert "已无法继续拆分" in str(exc_info.value)
+    assert "复用缓存" in str(exc_info.value)
+
+
+def test_qwen_analysis_disables_thinking_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.delenv("QWEN_ENABLE_THINKING", raising=False)
+    captured: dict[str, object] = {}
+    response_body = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+
+    def create_completion(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return _FakeCompletionStream(response_body)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analyze_rcm([_objective("1")], "一段短访谈")
+
+    assert captured["extra_body"] == {"enable_thinking": False}
+
+
+def test_qwen_thinking_can_be_enabled_by_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setenv("QWEN_ENABLE_THINKING", "1")
+    captured: dict[str, object] = {}
+    response_body = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+
+    def create_completion(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return _FakeCompletionStream(response_body)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    analyze_rcm([_objective("1")], "一段短访谈")
+
+    assert captured["extra_body"] == {"enable_thinking": True}
 
 
 def test_qwen_analysis_retries_transient_connection_errors(
@@ -1052,6 +1895,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
             source_name="a.wav",
             start=0,
             end=1,
+            speaker="A",
             quote="第一段访谈证据",
         ),
         EvidenceReference(
@@ -1059,6 +1903,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
             source_name="b.wav",
             start=2,
             end=3,
+            speaker="B",
             quote="第二段访谈证据",
         ),
     ]
@@ -1084,12 +1929,48 @@ def test_single_oversized_transcript_line_is_split_without_losing_source_metadat
     ) == "访谈内容" * 40
 
 
+def test_short_interview_is_analyzed_as_a_single_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RCM_CHUNK_MAX_CHARS", raising=False)
+    lines = [
+        f"[source_id=s1; file=a.wav] "
+        f"[00:{start // 60:02d}:{start % 60:02d}-00:{(start + 5) // 60:02d}:"
+        f"{(start + 5) % 60:02d}] 张三（被访谈人）: "
+        "采购申请由部门经理提交，财务审核预算后交采购部执行，相关单据在系统中留存，"
+        "每月由内控抽查并记录在检查表里。"
+        for start in range(0, 420, 5)
+    ]
+    transcript = "\n".join(lines)
+    assert len(transcript) > 7000
+
+    chunks = llm_analyzer._split_transcript(transcript)
+
+    assert len(chunks) == 1
+
+
+def test_chunk_size_can_be_overridden_by_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RCM_CHUNK_MAX_CHARS", "400")
+    lines = [
+        f"[source_id=s1; file=a.wav] [00:00:{index:02d}-00:00:{index + 1:02d}] "
+        "张三（被访谈人）: 采购申请由部门经理提交，财务审核预算后执行。"
+        for index in range(30)
+    ]
+
+    chunks = llm_analyzer._split_transcript("\n".join(lines))
+
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 400 for chunk in chunks)
+
+
 def test_many_objectives_are_split_into_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
-    assert llm_analyzer.OBJECTIVES_PER_ANALYSIS_REQUEST == 4
+    assert llm_analyzer.OBJECTIVES_PER_ANALYSIS_REQUEST == 2
     objectives = [
         RCMObjective(
             objective_no=str(index),
@@ -1126,10 +2007,457 @@ def test_many_objectives_are_split_into_batches(
 
     analysis = analyze_rcm(objectives, "一段短访谈")
 
-    assert sorted(request_batches) == [["0", "1", "2", "3"], ["4"]]
+    assert sorted(request_batches) == [["0", "1"], ["2", "3"], ["4"]]
     assert [result.objective_no for result in analysis.results] == [
         objective.objective_no for objective in objectives
     ]
+
+
+def test_objectives_are_diagnosed_one_category_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="外包商准入审查",
+            key_procedure="外包商选择及评估",
+            worksheet_row=2,
+            category="外包商选择及评估",
+        ),
+        RCMObjective(
+            objective_no="2",
+            control_objective="外包商选择须经审批",
+            key_procedure="外包商选择及评估",
+            worksheet_row=3,
+            category="外包商选择及评估",
+        ),
+        RCMObjective(
+            objective_no="3",
+            control_objective="定期复核外包商表现",
+            key_procedure="外包商定期表现评估",
+            worksheet_row=4,
+            category="外包商定期表现评估",
+        ),
+    ]
+    request_batches: list[list[str]] = []
+
+    def create_completion(**kwargs: object) -> object:
+        content = kwargs["messages"][1]["content"]
+        identifiers = [
+            objective.objective_no
+            for objective in objectives
+            if f'"objective_no": "{objective.objective_no}"' in content
+        ]
+        request_batches.append(identifiers)
+        return _FakeCompletionStream(
+            RCMRootAnalysis(
+                results=[_result(identifier) for identifier in identifiers]
+            ).model_dump_json()
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    progress: list[tuple[int, str]] = []
+    analysis = analyze_rcm(
+        objectives,
+        "一段短访谈",
+        lambda percent, message: progress.append((percent, message)),
+    )
+
+    assert request_batches == [["1", "2"], ["3"]]
+    assert [result.objective_no for result in analysis.results] == ["1", "2", "3"]
+    assert any("1/2" in message and "外包商选择及评估" in message for _, message in progress)
+    assert any("2/2" in message and "外包商定期表现评估" in message for _, message in progress)
+
+
+def test_category_diagnosis_logs_elapsed_time_per_group(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="外包商准入审查",
+            key_procedure="外包商选择及评估",
+            worksheet_row=2,
+            category="外包商选择及评估",
+        ),
+        RCMObjective(
+            objective_no="2",
+            control_objective="定期复核外包商表现",
+            key_procedure="外包商定期表现评估",
+            worksheet_row=3,
+            category="外包商定期表现评估",
+        ),
+    ]
+
+    def create_completion(**kwargs: object) -> object:
+        content = kwargs["messages"][1]["content"]
+        identifiers = [
+            objective.objective_no
+            for objective in objectives
+            if f'"objective_no": "{objective.objective_no}"' in content
+        ]
+        return _FakeCompletionStream(
+            RCMRootAnalysis(
+                results=[_result(identifier) for identifier in identifiers]
+            ).model_dump_json()
+        )
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    with caplog.at_level("INFO", logger="backend.llm_analyzer"):
+        analyze_rcm(objectives, "一段短访谈")
+
+    messages = [record.getMessage() for record in caplog.records]
+    finished = [message for message in messages if "category diagnosis finished" in message]
+    assert len(finished) == 2
+    assert all("elapsed=" in message for message in finished)
+    assert any("category diagnosis completed" in message for message in messages)
+
+
+def test_streaming_response_is_aborted_at_the_total_time_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "_llm_timeout_seconds", lambda: 0.1)
+    monkeypatch.setattr(llm_analyzer, "time", SimpleNamespace(sleep=lambda _: None))
+    calls = 0
+
+    class SlowStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __enter__(self) -> "SlowStream":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            self.closed = True
+            return False
+
+        def close(self) -> None:
+            self.closed = True
+
+        def __iter__(self):
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content='{"results": ['))]
+            )
+            stall_until = monotonic() + 0.4
+            while monotonic() < stall_until:
+                sleep(0.01)
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="]}"))]
+            )
+
+    def create_completion(**kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return SlowStream()
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create_completion)
+            )
+        ),
+    )
+
+    with pytest.raises(LLMAnalysisError, match="总时长上限"):
+        analyze_rcm([_objective("1")], "一段短访谈")
+
+    # An unsplittable batch is tried once at the base timeout and once more at the
+    # escalated timeout before the objective is marked as failed.
+    assert calls == 2
+
+
+def _timed_out_transcript() -> str:
+    return "\n".join(
+        f"[source_id=rec-1; file=interview.wav] "
+        f"[00:00:0{index}-00:00:0{index + 1}] 张三（被访谈人）: {text}"
+        for index, text in enumerate(
+            [
+                "采购申请由经理审批。",
+                "供应商准入由财务复核。",
+                "发货前复核客户信用。",
+                "应收账款每月对账。",
+            ],
+            start=1,
+        )
+    )
+
+
+def _evidence_row(objective: RCMObjective, start: int, quote: str) -> RCMRowAnalysis:
+    return RCMRowAnalysis(
+        objective_no=objective.objective_no,
+        control_objective=objective.control_objective,
+        conclusion_status="effective",
+        is_ai_inferred=True,
+        current_control_activities=quote,
+        control_frequency="每月",
+        walkthrough_document="访谈描述相关控制",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        source_quote_snippets=[quote],
+        evidence=[
+            EvidenceReference(
+                source_id="rec-1",
+                source_name="interview.wav",
+                start=start,
+                end=start + 1,
+                speaker="张三",
+                quote=quote,
+            )
+        ],
+    )
+
+
+def test_timed_out_batch_is_split_and_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setenv("RCM_OBJECTIVES_PER_REQUEST", "4")
+    objectives = [
+        RCMObjective(
+            objective_no=str(index),
+            control_objective=f"目标 {index}",
+            key_procedure="",
+            worksheet_row=index + 1,
+        )
+        for index in range(1, 5)
+    ]
+    quotes = [
+        "采购申请由经理审批。",
+        "供应商准入由财务复核。",
+        "发货前复核客户信用。",
+        "应收账款每月对账。",
+    ]
+    batches: list[list[str]] = []
+
+    def fake_batch(
+        batch: list[RCMObjective],
+        transcript: str,
+        historical_rcm: str | None = None,
+        progress_callback: object = None,
+        warning_callback: object = None,
+        semantic_summary: object = None,
+        **kwargs: object,
+    ) -> RCMRootAnalysis:
+        identifiers = [objective.objective_no for objective in batch]
+        batches.append(identifiers)
+        if len(batch) > 2:
+            raise llm_analyzer._BatchTimeoutError(
+                "qwen 分析响应超过 180 秒总时长上限。"
+            )
+        return RCMRootAnalysis(
+            results=[
+                _evidence_row(
+                    objective,
+                    int(objective.objective_no),
+                    quotes[int(objective.objective_no) - 1],
+                )
+                for objective in batch
+            ]
+        )
+
+    monkeypatch.setattr(llm_analyzer, "_analyze_rcm_batch", fake_batch)
+
+    analysis = analyze_rcm(objectives, _timed_out_transcript())
+
+    assert batches == [["1", "2", "3", "4"], ["1", "2"], ["3", "4"]]
+    assert [result.objective_no for result in analysis.results] == [
+        "1",
+        "2",
+        "3",
+        "4",
+    ]
+    assert all(result.current_control_activities for result in analysis.results)
+
+
+def test_single_failed_batch_does_not_abort_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    monkeypatch.setattr(llm_analyzer, "TRANSCRIPT_CHUNK_MAX_CHARS", 80)
+    objectives = [
+        RCMObjective(
+            objective_no=str(index),
+            control_objective=f"目标 {index}",
+            key_procedure="",
+            worksheet_row=index + 1,
+        )
+        for index in range(1, 3)
+    ]
+    transcript = _timed_out_transcript()
+    warnings: list[str] = []
+
+    def fake_batch(
+        batch: list[RCMObjective],
+        chunk: str,
+        historical_rcm: str | None = None,
+        progress_callback: object = None,
+        warning_callback: object = None,
+        semantic_summary: object = None,
+        **kwargs: object,
+    ) -> RCMRootAnalysis:
+        if "应收账款每月对账" in chunk:
+            raise llm_analyzer.LLMAnalysisError("qwen 服务暂时不可用。")
+        return RCMRootAnalysis(
+            results=[
+                _evidence_row(
+                    objective,
+                    int(objective.objective_no),
+                    "采购申请由经理审批。",
+                )
+                for objective in batch
+            ]
+        )
+
+    monkeypatch.setattr(llm_analyzer, "_analyze_rcm_batch", fake_batch)
+
+    analysis = analyze_rcm(objectives, transcript, warning_callback=warnings.append)
+
+    # At least one chunk succeeded, so the run completes and explicitly reports
+    # the chunks it could not finish instead of failing wholesale.
+    assert len(analysis.results) == 2
+    assert any("个分析批次未完成" in warning for warning in warnings)
+
+
+def test_failed_category_group_keeps_results_from_other_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="采购审批",
+            key_procedure="采购",
+            worksheet_row=2,
+            category="采购",
+        ),
+        RCMObjective(
+            objective_no="2",
+            control_objective="发货复核",
+            key_procedure="销售",
+            worksheet_row=3,
+            category="销售",
+        ),
+    ]
+    transcript = _timed_out_transcript()
+    warnings: list[str] = []
+
+    def fake_batch(
+        batch: list[RCMObjective],
+        chunk: str,
+        historical_rcm: str | None = None,
+        progress_callback: object = None,
+        warning_callback: object = None,
+        semantic_summary: object = None,
+        **kwargs: object,
+    ) -> RCMRootAnalysis:
+        if batch[0].category == "采购":
+            raise llm_analyzer.LLMAnalysisError("采购大类分析失败。")
+        return RCMRootAnalysis(
+            results=[
+                _evidence_row(
+                    objective, 3, "发货前复核客户信用。"
+                )
+                for objective in batch
+            ]
+        )
+
+    monkeypatch.setattr(llm_analyzer, "_analyze_rcm_batch", fake_batch)
+
+    analysis = analyze_rcm(objectives, transcript, warning_callback=warnings.append)
+
+    by_id = {result.objective_no: result for result in analysis.results}
+    assert by_id["2"].current_control_activities == "发货前复核客户信用。"
+    assert by_id["1"].current_control_activities == ""
+    assert "采购" in by_id["1"].validation_warning
+    assert any("个大类未完成诊断" in warning for warning in warnings)
+
+
+def test_failed_batch_marks_its_objectives_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    objectives = [
+        RCMObjective(
+            objective_no=str(index),
+            control_objective=f"目标 {index}",
+            key_procedure="",
+            worksheet_row=index + 1,
+        )
+        for index in range(1, 9)
+    ]
+    warnings: list[str] = []
+    quotes = {
+        "1": "采购申请由经理审批。",
+        "2": "供应商准入由财务复核。",
+        "3": "发货前复核客户信用。",
+        "4": "应收账款每月对账。",
+    }
+
+    def fake_batch(
+        batch: list[RCMObjective],
+        chunk: str,
+        historical_rcm: str | None = None,
+        progress_callback: object = None,
+        warning_callback: object = None,
+        semantic_summary: object = None,
+        **kwargs: object,
+    ) -> RCMRootAnalysis:
+        if int(batch[0].objective_no) > 4:
+            raise llm_analyzer.LLMAnalysisError("qwen 响应超过 180 秒总时长上限。")
+        return RCMRootAnalysis(
+            results=[
+                _evidence_row(
+                    objective,
+                    int(objective.objective_no),
+                    quotes[objective.objective_no],
+                )
+                for objective in batch
+            ]
+        )
+
+    monkeypatch.setattr(llm_analyzer, "_analyze_rcm_batch", fake_batch)
+
+    analysis = analyze_rcm(objectives, _timed_out_transcript(), warning_callback=warnings.append)
+
+    by_id = {result.objective_no: result for result in analysis.results}
+    assert by_id["1"].current_control_activities == "采购申请由经理审批。"
+    assert by_id["5"].current_control_activities == ""
+    assert "未完成" in by_id["5"].validation_warning
+    assert "复用缓存" in by_id["5"].validation_warning
+    assert any("个分析批次未完成" in warning for warning in warnings)
 
 
 def test_rcm_batches_run_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1354,10 +2682,25 @@ def test_build_analysis_prompt_uses_first_pass_mode_without_history() -> None:
     assert "【诊断与自主推断规则】" in prompt
     assert "is_ai_inferred 必须为 true" in prompt
     assert "is_insufficient_evidence=true" in prompt
+    assert "只涉及其中一个" in prompt
     assert "source_quote_snippets=[]" in prompt
     assert "完全未提及" in prompt
     assert "摘要仅辅助理解，不是证据。" in prompt
-    assert prompt.rstrip().endswith("以被审计人陈述的事实为准。")
+    assert "未指定角色不得仅凭发言次数或说话人编号猜测身份" in prompt
+
+
+def test_build_analysis_prompt_respects_user_assigned_speaker_roles() -> None:
+    transcript = (
+        "[source_id=r1; file=interview.wav] [00:00:01-00:00:02] 李审计（访谈人）: 请说明复核流程。\n"
+        "[source_id=r1; file=interview.wav] [00:00:03-00:00:04] 王经理（被访谈人）: 我每月复核对账单。"
+    )
+
+    prompt = _build_analysis_prompt([_objective("1")], transcript, None)
+
+    assert "李审计（访谈人）" in prompt
+    assert "王经理（被访谈人）" in prompt
+    assert "该角色由审计人员指定，必须遵循" in prompt
+    assert "evidence.speaker 请使用逐字稿中的完整原始说话人标签" in prompt
 
 
 def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript() -> None:
@@ -1369,7 +2712,7 @@ def test_build_analysis_prompt_uses_incremental_mode_with_history_and_transcript
 
     assert "增量更新与重新归类" in prompt
     assert "不得把历史结论当作新访谈证据" in prompt
-    assert "频率未提及本身不能决定有效或缺陷" in prompt
+    assert "控制活动与控制频率都涉及才判定有效或缺陷" in prompt
     assert "不要求受访者直接承认失败" in prompt
     assert "<historical_rcm>" in prompt
     assert "<interview_transcript>" in prompt
@@ -1597,10 +2940,11 @@ def test_rcm_response_parses_legacy_numeric_conclusion_status(
 
     assert result.conclusion_status == expected_status
     if raw_status in (2, "2"):
-        assert result.is_insufficient_evidence is False
-        assert result.source_quote_snippets == []
-        assert result.evidence == []
-        assert result.current_control_activities == ""
+        # Legacy "2" means "cannot conclude"; with verified quotes it becomes
+        # a pending assessment instead of silently discarding the evidence.
+        assert result.is_insufficient_evidence is True
+        assert result.source_quote_snippets == ["审批已完成"]
+        assert result.evidence
     elif expected_status == "deficient":
         assert result.is_deficiency is True
 
@@ -1643,6 +2987,105 @@ def test_rcm_response_treats_unknown_status_as_insufficient_with_verified_quotes
     assert result.is_deficiency is False
     assert result.defects_identified is None
     assert result.source_quote_snippets == ["审批情况不清楚"]
+
+
+def test_insufficient_evidence_keeps_transcribed_facts_without_conclusion() -> None:
+    payload = _result("1").model_dump(mode="json")
+    payload.update(
+        {
+            "conclusion_status": None,
+            "is_insufficient_evidence": True,
+            "is_ai_inferred": False,
+            "current_control_activities": "每半年对外包商进行一次抽检，结果在部门内部留存。",
+            "control_frequency": "每半年",
+            "source_quote_snippets": ["我们基本上是每半年抽几家看看"],
+            "evidence": [
+                {
+                    "source_id": "recording-1",
+                    "source_name": "interview.wav",
+                    "start": 1,
+                    "end": 5,
+                    "speaker": "B",
+                    "quote": "我们基本上是每半年抽几家看看",
+                }
+            ],
+        }
+    )
+
+    parsed = RCMRootAnalysis.model_validate_json(
+        llm_analyzer.json.dumps({"results": [payload]}, ensure_ascii=False)
+    )
+    result = _validate_analysis(
+        parsed,
+        [_objective("1")],
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] B: 我们基本上是每半年抽几家看看",
+    ).results[0]
+
+    assert result.is_insufficient_evidence is True
+    assert result.conclusion_status is None
+    assert result.current_control_activities == "每半年对外包商进行一次抽检，结果在部门内部留存。"
+    assert result.control_frequency == "每半年"
+
+
+def test_numeric_status_two_becomes_pending_without_dropping_extracted_facts() -> None:
+    payload = _result("1").model_dump(mode="json")
+    payload.update(
+        {
+            "conclusion_status": "2",
+            "is_insufficient_evidence": False,
+            "current_control_activities": "每半年对外包商进行抽检。",
+            "control_frequency": "",
+            "source_quote_snippets": ["我们每半年抽几家看看"],
+            "evidence": [
+                {
+                    "source_id": "recording-1",
+                    "source_name": "interview.wav",
+                    "start": 1,
+                    "end": 5,
+                    "speaker": "B",
+                    "quote": "我们每半年抽几家看看",
+                }
+            ],
+        }
+    )
+
+    row = RCMRootAnalysis.model_validate_json(
+        llm_analyzer.json.dumps({"results": [payload]}, ensure_ascii=False)
+    ).results[0]
+
+    assert row.conclusion_status is None
+    assert row.is_insufficient_evidence is True
+    assert row.current_control_activities == "每半年对外包商进行抽检。"
+
+
+def test_pending_row_without_activity_or_frequency_falls_back_to_not_mentioned() -> None:
+    analysis = RCMRootAnalysis(
+        results=[
+            _result("1").model_copy(
+                update={
+                    "is_insufficient_evidence": True,
+                    "current_control_activities": "",
+                    "control_frequency": "",
+                    "source_quote_snippets": ["相關但含糊的訪談原話"],
+                    "evidence": [
+                        EvidenceReference(
+                            source_id="recording-1",
+                            start=1,
+                            end=5,
+                            quote="相關但含糊的訪談原話",
+                        )
+                    ],
+                }
+            )
+        ]
+    )
+
+    row = _repair_diagnosis_contract(analysis).results[0]
+
+    assert row.is_insufficient_evidence is False
+    assert row.source_quote_snippets == []
+    assert row.evidence == []
 
 
 def test_qwen_analysis_continues_when_response_uses_legacy_numeric_status(
@@ -2094,7 +3537,7 @@ def test_semantic_summary_realigns_verified_quote_to_original_transcript_timing(
     assert evidence.speaker == "A"
     assert evidence.start == 88
     assert evidence.end == 91
-    assert evidence.quote == "市场监督部门会来检查相关记录"
+    assert evidence.quote == "市场监督部门会来检查相关记录。"
 
 
 def test_semantic_summary_discards_quote_that_cannot_be_found_in_source() -> None:
@@ -2258,6 +3701,95 @@ def test_each_transcript_chunk_is_summarized_once_and_reused_across_batches(
     assert [row.objective_no for row in result.results] == ["1", "2", "3"]
     assert summarized_chunks == [transcript]
     assert forwarded_summaries == [summary, summary]
+
+
+def test_export_sanitizer_strips_conclusion_without_matching_snippets() -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] 张三（被访谈人）: 每周抽检一次，检查表留档。"
+    )
+    row = RCMRowAnalysis(
+        objective_no="1",
+        conclusion_status="deficient",
+        is_deficiency=True,
+        defects_identified="检查表未留档",
+        deficiency="检查表未留档",
+        updated_status="缺陷",
+        change_type="新增缺陷",
+        current_control_activities="每周抽检并留档",
+        control_frequency="每周",
+        walkthrough_document="",
+        control_gap="未留档",
+        reference="",
+        source_quote_snippets=["检查表未留档（推断）"],
+        evidence=[
+            EvidenceReference(
+                source_id="recording-1",
+                start=1,
+                end=5,
+                speaker="张三（被访谈人）",
+                quote="每周抽检一次，检查表留档。",
+            )
+        ],
+    )
+
+    analysis, pending = sanitize_analysis_for_export(
+        RCMRootAnalysis(results=[row]), transcript
+    )
+
+    sanitized = analysis.results[0]
+    assert sanitized.conclusion_status is None
+    assert sanitized.is_deficiency is False
+    assert sanitized.deficiency == ""
+    assert sanitized.control_gap == ""
+    assert sanitized.updated_status == ""
+    assert sanitized.change_type == ""
+    assert sanitized.current_control_activities == "每周抽检并留档"
+    assert sanitized.control_frequency == "每周"
+    assert sanitized.evidence
+    assert "导出校验未通过" in sanitized.validation_warning
+    assert pending[0]["objective_no"] == "1"
+    assert "原话片段与引文不一致" in pending[0]["problems"]
+
+
+def test_export_sanitizer_keeps_manual_review_overrides_untouched() -> None:
+    transcript = (
+        "[source_id=recording-1; file=interview.wav] "
+        "[00:00:01-00:00:05] 张三（被访谈人）: 每周抽检一次，检查表留档。"
+    )
+    row = RCMRowAnalysis(
+        objective_no="1",
+        conclusion_status="deficient",
+        is_deficiency=True,
+        defects_identified="检查表未留档",
+        deficiency="检查表未留档",
+        updated_status="缺陷",
+        current_control_activities="每周抽检并留档",
+        control_frequency="每周",
+        walkthrough_document="",
+        control_gap="未留档",
+        reference="",
+        source_quote_snippets=["检查表未留档（推断）"],
+        evidence=[
+            EvidenceReference(
+                source_id="recording-1",
+                start=1,
+                end=5,
+                speaker="张三（被访谈人）",
+                quote="每周抽检一次，检查表留档。",
+            )
+        ],
+        validation_warning="该目标结论未通过录音证据或状态校验",
+        manual_review_override=True,
+        manual_review_note="已回听录音确认证据充分",
+    )
+
+    analysis, pending = sanitize_analysis_for_export(
+        RCMRootAnalysis(results=[row]), transcript
+    )
+
+    assert analysis.results[0] == row
+    assert pending == []
 
 
 def test_merge_change_type_prefers_new_deficiency() -> None:

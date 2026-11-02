@@ -5,6 +5,7 @@ import type {
   RCMObjective,
   RCMRootAnalysis,
   SpeakerMatch,
+  SpeakerRole,
   TranscriptionJob,
   TranscriptSegment,
 } from "./types";
@@ -18,6 +19,7 @@ interface AuditState {
   objectives: RCMObjective[];
   segments: TranscriptSegment[];
   speakerNames: Record<string, string>;
+  speakerRoles: Record<string, SpeakerRole>;
   speakerMatches: SpeakerMatch[];
   analysis: RCMRootAnalysis | null;
   job: TranscriptionJob | null;
@@ -32,6 +34,7 @@ interface AuditState {
   setObjectives: (objectives: RCMObjective[]) => void;
   setSegments: (segments: TranscriptSegment[]) => void;
   setSpeakerName: (speakerId: string, name: string) => void;
+  setSpeakerRole: (speakerId: string, role: SpeakerRole | null) => void;
   setSpeakerMatches: (matches: SpeakerMatch[]) => void;
   editSegment: (index: number, text: string) => void;
   setJob: (job: TranscriptionJob | null) => void;
@@ -54,6 +57,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
   objectives: [],
   segments: [],
   speakerNames: {},
+  speakerRoles: {},
   speakerMatches: [],
   analysis: null,
   job: null,
@@ -66,6 +70,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
       audioSources,
       segments: [],
       speakerNames: {},
+      speakerRoles: {},
       speakerMatches: [],
       job: null,
       error: null,
@@ -81,6 +86,9 @@ export const useAuditStore = create<AuditState>()((set) => ({
         speakerNames: Object.fromEntries(
           Object.entries(state.speakerNames).filter(([speakerId]) => speakerIds.has(speakerId)),
         ),
+        speakerRoles: Object.fromEntries(
+          Object.entries(state.speakerRoles).filter(([speakerId]) => speakerIds.has(speakerId)),
+        ),
         speakerMatches: state.speakerMatches.filter((match) => speakerIds.has(match.speaker_id)),
         ...invalidatedAnalysis,
       };
@@ -94,6 +102,7 @@ export const useAuditStore = create<AuditState>()((set) => ({
       objectives: [],
       segments: [],
       speakerNames: {},
+      speakerRoles: {},
       speakerMatches: [],
       job: null,
       error: null,
@@ -128,6 +137,11 @@ export const useAuditStore = create<AuditState>()((set) => ({
             state.speakerNames[speakerId] ?? labels.get(speakerId) ?? speakerId,
           ]),
         ),
+        speakerRoles: Object.fromEntries(
+          Object.entries(state.speakerRoles).filter(([speakerId]) =>
+            segments.some((segment) => segment.speaker_id === speakerId),
+          ),
+        ),
         ...(state.demoMode ? {} : invalidatedAnalysis),
       };
     }),
@@ -136,6 +150,16 @@ export const useAuditStore = create<AuditState>()((set) => ({
       speakerNames: { ...state.speakerNames, [speakerId]: name },
       ...(state.demoMode ? {} : invalidatedAnalysis),
     })),
+  setSpeakerRole: (speakerId, role) =>
+    set((state) => {
+      const speakerRoles = { ...state.speakerRoles };
+      if (role) speakerRoles[speakerId] = role;
+      else delete speakerRoles[speakerId];
+      return {
+        speakerRoles,
+        ...(state.demoMode ? {} : invalidatedAnalysis),
+      };
+    }),
   setSpeakerMatches: (speakerMatches) => set({ speakerMatches }),
   editSegment: (index, text) =>
     set((state) => ({

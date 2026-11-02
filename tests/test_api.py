@@ -4,7 +4,7 @@ import json
 
 import httpx
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from backend import main
 from backend.main import app
@@ -41,7 +41,7 @@ def test_health_endpoint() -> None:
     assert response.json() == {"status": "ok"}
 
 
-def test_export_revalidates_evidence_quote_against_transcript() -> None:
+def test_export_sanitizes_unverifiable_evidence_and_lists_pending_review() -> None:
     analysis = RCMRootAnalysis(
         results=[
             RCMRowAnalysis(
@@ -87,8 +87,12 @@ def test_export_revalidates_evidence_quote_against_transcript() -> None:
         )
     )
 
-    assert response.status_code == 422
-    assert "could not be verified" in response.json()["detail"]
+    assert response.status_code == 200
+    assert response.headers["x-pending-review-count"] == "1"
+    workbook = load_workbook(BytesIO(response.content))
+    assert "待复核清单" in workbook.sheetnames
+    pending_rows = list(workbook["待复核清单"].values)
+    assert any(str(row[0]) == "1" for row in pending_rows[2:])
 
 
 def test_voiceprint_registration_listing_and_deletion(

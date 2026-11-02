@@ -27,6 +27,10 @@ class RCMObjective(BaseModel):
     control_objective: str
     key_procedure: str = ""
     worksheet_row: int = Field(ge=1)
+    category: str = Field(
+        default="",
+        description="Key Procedure group the objective belongs to; used only for grouping analysis requests",
+    )
 
 
 class EvidenceReference(BaseModel):
@@ -36,6 +40,7 @@ class EvidenceReference(BaseModel):
     end: float = Field(gt=0)
     speaker: str = ""
     quote: str = ""
+    shared_objectives: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def end_follows_start(self) -> "EvidenceReference":
@@ -101,6 +106,10 @@ class RCMRowAnalysis(RCMDiagnosisItem):
         default="",
         description="Server-generated evidence validation warning; leave empty in model output",
     )
+    evidence_review_warning: str = Field(
+        default="",
+        description="Server-generated warning for evidence shared across RCM objectives",
+    )
     manual_review_override: bool = Field(
         default=False,
         description="Explicit human approval to export a finding despite its evidence warning",
@@ -153,9 +162,8 @@ class RCMRowAnalysis(RCMDiagnosisItem):
                         "deficiency": "",
                     }
                 )
-            if status_text == "2":
-                return cls._clear_unmentioned_diagnosis(normalized)
-            return normalized
+            if mapped_status is not None:
+                return normalized
         normalized["conclusion_status"] = None
 
         evidence = normalized.get("evidence")

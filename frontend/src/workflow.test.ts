@@ -10,6 +10,8 @@ import {
   getRcmExportValidationIssues,
   formatTimestamp,
   isRcmDefectAssessmentPending,
+  isRcmEvidenceOverrideConfirmed,
+  rcmPendingLabel,
   summarizeRcm,
 } from "./workflow";
 import type { RCMObjective, RCMRowAnalysis, TranscriptSegment } from "./types";
@@ -48,6 +50,7 @@ describe("transcript workflow", () => {
     const results: RCMRowAnalysis[] = [
       {
         objective_no: "B1",
+        conclusion_status: "effective",
         current_control_activities: "每月复核",
         control_frequency: "每月",
         walkthrough_document: "",
@@ -116,8 +119,63 @@ describe("transcript workflow", () => {
         diagnosed: 3,
         compliant: 1,
         risks: 1,
+        awaiting: 1,
+        awaitingCompleteFacts: 0,
         pending: 1,
+        blocked: 1,
+        overridden: 0,
+        notMentioned: 0,
       });
+    });
+
+    it("treats complete facts without a conclusion as pending and labels them clearly", () => {
+      const undecided: RCMRowAnalysis = {
+        ...results[0],
+        conclusion_status: null,
+        is_insufficient_evidence: true,
+      };
+
+      expect(isRcmDefectAssessmentPending(undecided)).toBe(true);
+      expect(rcmPendingLabel(undecided)).toBe("事实齐全，待定性（需人工判定）");
+      expect(rcmPendingLabel(results[3])).toBe("待判断（频率未提及）");
+      expect(summarizeRcm(objectives, [undecided, results[1], results[2], results[3]]).awaitingCompleteFacts).toBe(1);
+    });
+
+    it("counts manually confirmed objectives separately from unresolved ones", () => {
+      const confirmed: RCMRowAnalysis[] = [
+        results[0],
+        results[1],
+        results[3],
+        { ...results[2], manual_review_override: true, manual_review_note: "已回听录音确认证据" },
+      ];
+
+      const summary = summarizeRcm(objectives, confirmed);
+
+      expect(summary.diagnosed).toBe(3);
+      expect(summary.blocked).toBe(0);
+      expect(summary.overridden).toBe(1);
+      expect(summary.pending).toBe(1);
+      expect(summary.notMentioned).toBe(0);
+    });
+
+    it("counts objectives without any diagnosis as not mentioned", () => {
+      const summary = summarizeRcm(objectives, results.slice(0, 2));
+
+      expect(summary.notMentioned).toBe(2);
+      expect(summary.blocked).toBe(0);
+    });
+
+    it("only treats an override with a reviewer note as confirmed", () => {
+      expect(isRcmEvidenceOverrideConfirmed({
+        ...results[2],
+        manual_review_override: true,
+        manual_review_note: "   ",
+      })).toBe(false);
+      expect(isRcmEvidenceOverrideConfirmed({
+        ...results[2],
+        manual_review_override: true,
+        manual_review_note: "已回听录音确认证据充分",
+      })).toBe(true);
     });
 
     it("filters control objectives by searchable fields and status", () => {
@@ -170,7 +228,12 @@ describe("transcript workflow", () => {
         diagnosed: 3,
         compliant: 1,
         risks: 1,
+        awaiting: 0,
+        awaitingCompleteFacts: 0,
         pending: 0,
+        blocked: 1,
+        overridden: 0,
+        notMentioned: 0,
       });
       expect(filterRcmObjectives(objectives, diagnosisResults, "", "unassessed").map(
         (item) => item.objective_no,
@@ -194,6 +257,17 @@ describe("transcript workflow", () => {
     expect(buildTranscript(segments, { "Speaker 0": "审计师" })).toBe(
       "[00:00:12-00:00:15] 审计师: 请提供审批记录。",
     );
+  });
+
+  it("includes explicitly selected speaker roles in evidence-grounded transcripts", () => {
+    const transcript = buildTranscript(
+      [{ ...segments[0], source_id: "recording-1", source_name: "interview.wav" }],
+      { "Speaker 0": "李经理" },
+      true,
+      { "Speaker 0": "interviewee" },
+    );
+
+    expect(transcript).toContain("李经理（被访谈人）: 请提供审批记录。");
   });
 
   it("adds recording identifiers for evidence-grounded analysis prompts", () => {

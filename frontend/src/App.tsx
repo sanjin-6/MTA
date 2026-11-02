@@ -16,7 +16,7 @@ import type {
   RCMRowAnalysis,
   TranscriptSegment,
 } from "./types";
-import { buildTranscript, getRcmExportValidationIssues, isRcmDefectAssessmentPending } from "./workflow";
+import { buildTranscript, getRcmExportValidationIssues, isRcmDefectAssessmentPending, rcmPendingLabel } from "./workflow";
 
 const AUDIO_LIMIT = 500 * 1024 * 1024;
 const RCM_LIMIT = 50 * 1024 * 1024;
@@ -45,6 +45,7 @@ export default function App() {
     objectives,
     segments,
     speakerNames,
+    speakerRoles,
     speakerMatches,
     analysis,
     job,
@@ -59,6 +60,7 @@ export default function App() {
     setObjectives,
     setSegments,
     setSpeakerName,
+    setSpeakerRole,
     setSpeakerMatches,
     editSegment,
     setJob,
@@ -300,7 +302,7 @@ export default function App() {
       setCurrentStep(2);
       return;
     }
-    const transcript = hasTranscript ? buildTranscript(segments, speakerNames, true) : "";
+    const transcript = hasTranscript ? buildTranscript(segments, speakerNames, true, speakerRoles) : "";
     const authorized = window.confirm(
       historicalRcmFile
         ? "RCM 分析会将校对后的逐字稿文本（如有）与历史 RCM 底稿的结构化数据发送给已配置的 LLM 服务，不会发送原始录音或工作簿原文件。请确认你已获准将这些内容用于云端处理。"
@@ -362,7 +364,7 @@ export default function App() {
   const downloadDemoWorkpaper = () => {
     if (!analysis) return;
     const rows = analysis.results.map((result) =>
-      `<tr><td>${escapeHtml(result.objective_no)}</td><td>${escapeHtml(objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective ?? "")}</td><td>${escapeHtml(result.current_control_activities)}</td><td>${escapeHtml(result.control_frequency)}</td><td>${escapeHtml(result.walkthrough_document)}</td><td>${escapeHtml(result.control_gap)}</td><td>${escapeHtml(result.is_deficiency ? result.deficiency : isRcmDefectAssessmentPending(result) ? "频率未提及，未判断缺陷" : "未识别到明确缺陷")}</td><td>${escapeHtml(result.reference)}</td></tr>`,
+      `<tr><td>${escapeHtml(result.objective_no)}</td><td>${escapeHtml(objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective ?? "")}</td><td>${escapeHtml(result.current_control_activities)}</td><td>${escapeHtml(result.control_frequency)}</td><td>${escapeHtml(result.walkthrough_document)}</td><td>${escapeHtml(result.control_gap)}</td><td>${escapeHtml(result.is_deficiency ? result.deficiency : isRcmDefectAssessmentPending(result) ? rcmPendingLabel(result) : "未识别到明确缺陷")}</td><td>${escapeHtml(result.reference)}</td></tr>`,
     ).join("");
     const content = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>RCM 归类结果表格（示例）</title><style>body{font:14px/1.7 Arial,sans-serif;margin:24px;color:#1e293b}.warning{padding:12px;background:#fffbeb;color:#92400e;margin-bottom:16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:8px;text-align:left;vertical-align:top}</style><div class="warning">演示数据 · 非真实审计结果 · 不得用于正式审计</div><table><thead><tr><th>目标编号</th><th>控制目标</th><th>实际控制活动</th><th>控制频率</th><th>走访记录</th><th>控制差距</th><th>缺陷识别</th><th>证据来源</th></tr></thead><tbody>${rows}</tbody></table></html>`;
     const url = URL.createObjectURL(new Blob([content], { type: "text/html;charset=utf-8" }));
@@ -376,13 +378,9 @@ export default function App() {
   const downloadWorkpaper = async () => {
     if (!analysis) return;
     const validationIssues = getRcmExportValidationIssues(analysis.results);
-    if (validationIssues.length) {
-      setError(
-        `导出前校验未通过。以下控制目标仍有证据警告：${validationIssues.map((result) => `目标 ${result.objective_no}（${result.validation_warning}）`).join("；")}。请核对逐字稿后重新诊断。`,
-      );
-      setCurrentStep(3);
-      return;
-    }
+    const pendingNote = validationIssues.length
+      ? `控制目标 ${validationIssues.map((result) => result.objective_no).join("、")} 未通过证据校验：已按事实导出、结论留空，并列在"待复核清单"页。`
+      : "";
     setExporting(true);
     setError(null);
     setExportNotice("");
@@ -391,12 +389,19 @@ export default function App() {
         downloadDemoWorkpaper();
         setExportNotice("演示 HTML 底稿已下载。该文件标注为示例，不含真实审计数据。");
       } else if (rcmFile) {
-        await exportWorkpaper(
+        const pendingCount = await exportWorkpaper(
           rcmFile,
           analysis,
           buildTranscript(segments, speakerNames, true),
         );
-        setExportNotice("Excel 表格已导出。请确认文件保存在浏览器下载目录。");
+        const backendNote = pendingCount
+          ? `${pendingCount} 项未通过导出校验：已按事实写入、结论留空，并列在"待复核清单"页。`
+          : "";
+        setExportNotice(
+          ["Excel 表格已导出。请确认文件保存在浏览器下载目录。", pendingNote, backendNote]
+            .filter(Boolean)
+            .join(" "),
+        );
       } else {
         setError("请先上传并读取 RCM 工作簿后再导出。");
       }
@@ -470,6 +475,7 @@ export default function App() {
             audioElementRef={audioRef}
             segments={segments}
             speakerNames={speakerNames}
+            speakerRoles={speakerRoles}
             speakerMatches={speakerMatches}
             disabled={disabled}
             correctionDisabled={demoMode}
@@ -477,6 +483,11 @@ export default function App() {
             correctionNotice={correctionNotice}
             onSpeakerChange={(speakerId, name) => {
               setSpeakerName(speakerId, name);
+              setCorrectionNotice("");
+              setExportNotice("");
+            }}
+            onSpeakerRoleChange={(speakerId, role) => {
+              setSpeakerRole(speakerId, role);
               setCorrectionNotice("");
               setExportNotice("");
             }}
@@ -551,6 +562,7 @@ export default function App() {
             exporting={exporting}
             exportNotice={exportNotice}
             onExport={() => void downloadWorkpaper()}
+            onUpdate={updateFinding}
             onPrevious={() => setCurrentStep(3)}
             onNewRound={() => {
               startNewRound();

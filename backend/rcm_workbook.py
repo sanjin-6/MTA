@@ -16,6 +16,8 @@ _EXPORT_HISTORY_SHEET = "__MTA_EXPORT_HISTORY__"
 _EXPORT_HISTORY_HEADER = "MTA workpaper export history"
 _MANUAL_REVIEW_SHEET = "__MTA_MANUAL_REVIEW__"
 _MANUAL_REVIEW_HEADER = "MTA manual evidence review overrides"
+_PENDING_REVIEW_SHEET = "待复核清单"
+_PENDING_REVIEW_HEADER = "待人工复核的结论（本轮结论字段未写入）"
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,16 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
     worksheet = workbook[layout.sheet_name]
     objectives: list[RCMObjective] = []
     identifier_rows: dict[str, list[int]] = {}
+    current_category = ""
+
+    def procedure_value(row_number: int) -> object:
+        column = layout.procedure_column
+        if column is None:
+            return None
+        for merged in worksheet.merged_cells.ranges:
+            if merged.min_row <= row_number <= merged.max_row and merged.min_col <= column <= merged.max_col:
+                return worksheet.cell(merged.min_row, merged.min_col).value
+        return worksheet.cell(row_number, column).value
 
     for row_number in range(layout.header_row + 1, worksheet.max_row + 1):
         raw_objective = worksheet.cell(row_number, layout.objective_column).value
@@ -151,13 +163,17 @@ def read_rcm_objectives(source: bytes) -> list[RCMObjective]:
 
         procedure = ""
         if layout.procedure_column is not None:
-            procedure = str(worksheet.cell(row_number, layout.procedure_column).value or "").strip()
+            procedure = str(procedure_value(row_number) or "").strip()
+            # Merged cells leave the following rows blank; the heading row carries the group name.
+            if procedure and not re.fullmatch(r"\d+[.、]?", procedure):
+                current_category = procedure
         objectives.append(
             RCMObjective(
                 objective_no=objective_no,
                 control_objective=str(raw_objective).strip(),
                 key_procedure=procedure,
                 worksheet_row=row_number,
+                category=current_category,
             )
         )
 
@@ -220,7 +236,11 @@ def _complete_output_columns(workbook: Workbook, layout: _RCMLayout) -> _RCMLayo
     return replace(layout, **columns)
 
 
-def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
+def export_workpaper(
+    source: bytes,
+    analysis: RCMRootAnalysis,
+    pending_issues: list[dict[str, object]] | None = None,
+) -> bytes:
     workbook = _open_workbook(source)
     history = workbook[_EXPORT_HISTORY_SHEET] if _EXPORT_HISTORY_SHEET in workbook.sheetnames else None
     if history is not None and (
@@ -238,6 +258,15 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
         raise ValueError(
             f"The workbook uses the reserved worksheet name {_MANUAL_REVIEW_SHEET}."
         )
+    pending_sheet = (
+        workbook[_PENDING_REVIEW_SHEET]
+        if _PENDING_REVIEW_SHEET in workbook.sheetnames
+        else None
+    )
+    if pending_sheet is not None and pending_sheet["A1"].value != _PENDING_REVIEW_HEADER:
+        raise ValueError(
+            f"The workbook uses the reserved worksheet name {_PENDING_REVIEW_SHEET}."
+        )
     is_follow_up_export = bool(
         history is not None
         and history.sheet_state == "hidden"
@@ -251,36 +280,32 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
     row_by_identifier = {objective.objective_no: objective.worksheet_row for objective in objectives}
     if len(analysis.results) != len({result.objective_no for result in analysis.results}):
         raise ValueError("Analysis contains duplicate control objective identifiers.")
+    pending_issues = list(pending_issues or [])
+    flagged: dict[str, list[str]] = {}
+    for issue in pending_issues:
+        labels = flagged.setdefault(str(issue.get("objective_no", "")), [])
+        for problem in issue.get("problems") or []:
+            text = str(problem)
+            if text and text not in labels:
+                labels.append(text)
     for result in analysis.results:
-        classified = bool(
-            result.current_control_activities
-            or result.control_frequency
-            or result.walkthrough_document
-            or result.control_gap
-            or result.deficiency
-            or result.reference
-            or result.updated_status
-            or result.change_type
-            or result.is_deficiency
-        )
-        if result.validation_warning and classified and not result.manual_review_override:
-            raise ValueError(
-                f"Control objective {result.objective_no} has a validation warning "
-                "and cannot be exported as a finding."
-            )
         if result.manual_review_override and not result.manual_review_note.strip():
             raise ValueError(
                 f"Control objective {result.objective_no} requires a reviewer note "
                 "for manual evidence-warning override."
             )
-        if classified and not result.manual_review_override and (
-            not result.evidence
-            or any(not evidence.quote.strip() for evidence in result.evidence)
+        if result.manual_review_override:
+            continue
+        if result.validation_warning:
+            labels = flagged.setdefault(result.objective_no, [])
+            if "导出校验未通过" in result.validation_warning and not labels:
+                labels.append(result.validation_warning)
+        if not result.evidence or any(
+            not evidence.quote.strip() for evidence in result.evidence
         ):
-            raise ValueError(
-                f"Control objective {result.objective_no} has no quoted recording "
-                "evidence and cannot be exported as a finding."
-            )
+            labels = flagged.setdefault(result.objective_no, [])
+            if "缺少可回听的录音证据" not in labels:
+                labels.append("缺少可回听的录音证据")
     result_by_identifier = {result.objective_no: result for result in analysis.results}
 
     unknown_identifiers = set(result_by_identifier) - set(row_by_identifier)
@@ -294,12 +319,13 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
         worksheet = workbook[layout.sheet_name]
     for objective_no, result in result_by_identifier.items():
         row_number = row_by_identifier[objective_no]
+        is_flagged = objective_no in flagged
         values = (
             (layout.activity_column, result.current_control_activities),
             (layout.frequency_column, result.control_frequency),
             (layout.walkthrough_column, result.walkthrough_document),
-            (layout.gap_column, result.control_gap),
-            (layout.deficiency_column, result.deficiency),
+            (layout.gap_column, "" if is_flagged else result.control_gap),
+            (layout.deficiency_column, "" if is_flagged else result.deficiency),
             (layout.reference_column, _reference_with_sources(result)),
         )
         for column, value in values:
@@ -310,12 +336,42 @@ def export_workpaper(source: bytes, analysis: RCMRootAnalysis) -> bytes:
             )
         deficiency_cell = worksheet.cell(row_number, layout.deficiency_column)
 
-        if result.is_deficiency and deficiency_cell is not None:
+        if result.is_deficiency and not is_flagged and deficiency_cell is not None:
             deficiency_cell.fill = PatternFill(fill_type="solid", fgColor="FADBD8")
             font = copy(deficiency_cell.font)
             font.bold = True
             font.color = "9C0006"
             deficiency_cell.font = font
+
+    flagged_issues = [
+        (objective_no, labels)
+        for objective_no, labels in flagged.items()
+        if labels and objective_no not in {
+            result.objective_no
+            for result in result_by_identifier.values()
+            if result.manual_review_override
+        }
+    ]
+    if flagged_issues:
+        if pending_sheet is None:
+            pending_sheet = workbook.create_sheet(_PENDING_REVIEW_SHEET)
+            pending_sheet.append([_PENDING_REVIEW_HEADER])
+            pending_sheet.append(
+                ["控制目标编号", "控制目标", "问题", "访谈批次", "生成时间(UTC)", "处理建议"]
+            )
+        timestamp = datetime.now(timezone.utc).isoformat()
+        for objective_no, labels in sorted(flagged_issues):
+            result = result_by_identifier.get(objective_no)
+            pending_sheet.append(
+                [
+                    objective_no,
+                    result.control_objective if result else "",
+                    "；".join(labels),
+                    batch_number,
+                    timestamp,
+                    "回听录音或核对逐字稿后，在溯源页补全结论，或标记证据充足放行后重新导出。",
+                ]
+            )
 
     overrides = [result for result in result_by_identifier.values() if result.manual_review_override]
     if overrides:

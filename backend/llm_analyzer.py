@@ -12,6 +12,8 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
+from time import monotonic
 from typing import Literal, TypeVar
 
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
@@ -26,6 +28,7 @@ from backend.schemas import (
     RCMRowAnalysis,
 )
 from backend.topic_router import STRONG_SCORE, RoutingResult, route_objectives
+from backend.topic_router import _tokenize as _topic_tokenize
 
 logger = logging.getLogger(__name__)
 _SOURCE_TIMESTAMP_PATTERN = re.compile(
@@ -44,17 +47,22 @@ _TRANSCRIPT_LINE_PATTERN = re.compile(
     r"\[\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2}\]\s*[^:\r\n]+:\s*)"
     r"(?P<text>.*)$"
 )
-LLM_ANALYSIS_TIMEOUT_SECONDS = 180
+LLM_ANALYSIS_TIMEOUT_SECONDS = 300
+LLM_TIMEOUT_ESCALATION = 1.5
+LLM_TIMEOUT_RETRY_ATTEMPTS = 1
 LLM_CONNECTION_RETRY_ATTEMPTS = 2
 LLM_CONNECTION_RETRY_BASE_DELAY_SECONDS = 1
 LLM_STREAM_RETRY_ATTEMPTS = 2
 LLM_STREAM_RETRY_BASE_DELAY_SECONDS = 1
-TRANSCRIPT_CHUNK_MAX_CHARS = 3000
+TRANSCRIPT_CHUNK_MAX_CHARS = 12000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
-OBJECTIVES_PER_ANALYSIS_REQUEST = 4
-RCM_ANALYSIS_CONCURRENCY = 4
+OBJECTIVES_PER_ANALYSIS_REQUEST = 2
+RCM_ANALYSIS_CONCURRENCY = 2
 RCM_ANALYSIS_CACHE_SIZE = 2048
 EVIDENCE_FUZZY_MATCH_RATIO = 0.9
+EVIDENCE_PARAPHRASE_MATCH_RATIO = 0.8
+EVIDENCE_PARAPHRASE_MIN_CHARS = 8
+EVIDENCE_REPAIR_ATTEMPTS = 2
 EVIDENCE_FUZZY_ANCHOR_CHARS = 4
 EVIDENCE_FUZZY_MATCH_MIN_CHARS = 6
 SEMANTIC_SUMMARY_MIN_CHARS = 800
@@ -73,8 +81,46 @@ def _llm_timeout_seconds() -> int:
     return _env_int("LLM_TIMEOUT_SECONDS", LLM_ANALYSIS_TIMEOUT_SECONDS)
 
 
+def _timeout_escalation() -> float:
+    raw = os.getenv("LLM_TIMEOUT_ESCALATION", "").strip()
+    try:
+        value = float(raw) if raw else LLM_TIMEOUT_ESCALATION
+    except ValueError:
+        value = LLM_TIMEOUT_ESCALATION
+    return min(4.0, max(1.0, value))
+
+
+def _timeout_retry_attempts() -> int:
+    raw = os.getenv("LLM_TIMEOUT_RETRY_ATTEMPTS", "").strip()
+    if raw.isdigit():
+        return min(3, int(raw))
+    return LLM_TIMEOUT_RETRY_ATTEMPTS
+
+
 def _analysis_concurrency() -> int:
     return _env_int("RCM_ANALYSIS_CONCURRENCY", RCM_ANALYSIS_CONCURRENCY)
+
+
+def _objectives_per_request() -> int:
+    return _env_int(
+        "RCM_OBJECTIVES_PER_REQUEST", OBJECTIVES_PER_ANALYSIS_REQUEST
+    )
+
+
+def _chunk_max_chars() -> int:
+    return _env_int("RCM_CHUNK_MAX_CHARS", TRANSCRIPT_CHUNK_MAX_CHARS)
+
+
+def _qwen_thinking_enabled() -> bool:
+    """Qwen hybrid-thinking models default to thinking on; structured extraction
+    does not need it and the reasoning tokens are what blow past the request
+    deadline. Keep it opt-in."""
+    raw = os.getenv("QWEN_ENABLE_THINKING", "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _qwen_extra_body() -> dict[str, object]:
+    return {"enable_thinking": _qwen_thinking_enabled()}
 
 
 def _topic_routing_mode() -> str:
@@ -109,6 +155,16 @@ class LLMConfigurationError(RuntimeError):
 
 class LLMAnalysisError(RuntimeError):
     pass
+
+
+class _StreamDeadlineExceeded(RuntimeError):
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        super().__init__(f"Streaming response exceeded the {seconds:g}s total time limit.")
+
+
+class _BatchTimeoutError(LLMAnalysisError):
+    """One analysis batch exceeded the model's total time budget."""
 
 
 class _EvidenceValidationError(LLMAnalysisError):
@@ -176,18 +232,82 @@ def _stream_retry_attempts() -> int:
     return _env_int("LLM_STREAM_RETRY_ATTEMPTS", LLM_STREAM_RETRY_ATTEMPTS, minimum=0)
 
 
+def _consume_stream_with_deadline(stream: object, deadline_seconds: float) -> str:
+    """Collect streamed content while enforcing a total wall-clock budget.
+
+    The client's own timeout only bounds each individual read, so a provider that
+    keeps trickling tokens can hold a request open far longer than intended.
+    """
+
+    parts: list[str] = []
+    expired = threading.Event()
+
+    def abort() -> None:
+        expired.set()
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - aborting is best effort
+                logger.debug("Failed to close an expired streaming response.", exc_info=True)
+
+    timer = threading.Timer(deadline_seconds, abort)
+    timer.daemon = True
+    timer.start()
+    try:
+        with stream as handle:  # type: ignore[attr-defined]
+            for chunk in handle:
+                if expired.is_set():
+                    raise _StreamDeadlineExceeded(deadline_seconds)
+                if not chunk.choices:
+                    continue
+                content = chunk.choices[0].delta.content
+                if content:
+                    parts.append(content)
+    except _StreamDeadlineExceeded:
+        raise
+    except Exception as exc:
+        if expired.is_set():
+            raise _StreamDeadlineExceeded(deadline_seconds) from exc
+        raise
+    finally:
+        timer.cancel()
+    if expired.is_set():
+        raise _StreamDeadlineExceeded(deadline_seconds)
+    return "".join(parts)
+
+
 def _request_with_retries(
     provider: str,
     request: Callable[[], _RESPONSE_TYPE],
+    *,
+    deadline_attempts: int | None = None,
 ) -> _RESPONSE_TYPE:
     connection_attempts = _connection_retry_attempts()
     stream_attempts = _stream_retry_attempts()
+    deadline_budget = (
+        min(stream_attempts, 1) if deadline_attempts is None else deadline_attempts
+    )
     max_attempts = max(connection_attempts, stream_attempts) + 1
     for attempt in range(max_attempts):
         try:
             return request()
         except APITimeoutError:
             raise
+        except _StreamDeadlineExceeded as exc:
+            if attempt >= deadline_budget:
+                raise
+            delay = LLM_STREAM_RETRY_BASE_DELAY_SECONDS * (2**attempt)
+            logger.warning(
+                "%s streaming response exceeded the %gs total time limit; retrying in "
+                "%d seconds (attempt %d/%d).",
+                provider,
+                exc.seconds,
+                delay,
+                attempt + 1,
+                deadline_budget + 1,
+            )
+            time.sleep(delay)
         except APIStatusError as exc:
             retryable = exc.status_code in {408, 409, 429} or exc.status_code >= 500
             if not retryable or attempt >= stream_attempts:
@@ -266,6 +386,43 @@ def _client_settings() -> tuple[str, str, str | None, str]:
     return provider, api_key, base_url, model
 
 
+def _evidence_reference_problem(
+    evidence: EvidenceReference,
+    transcript: str,
+    source_ids: set[str],
+    source_names: dict[str, str],
+    source_bounds: dict[str, tuple[float, float]],
+    transcript_lines: "dict[str, list[_TranscriptLine]]",
+) -> str | None:
+    """Return the validation problem for one evidence reference, if any."""
+    if not transcript or evidence.source_id not in source_ids:
+        return "evidence source is absent from the transcript"
+    source_lines = transcript_lines.get(evidence.source_id, [])
+    matching_lines = [
+        line
+        for line in source_lines
+        if line.start <= evidence.end and line.end >= evidence.start
+    ]
+    if (
+        evidence.source_id not in source_names
+        or evidence.source_id not in source_bounds
+        or evidence.start < source_bounds[evidence.source_id][0] - 1
+        or evidence.end > source_bounds[evidence.source_id][1] + 1
+        or not matching_lines
+    ):
+        return "evidence timestamps are outside the transcript"
+    normalized_quote = _normalize_evidence_text(evidence.quote)
+    quote_match = _locate_quote(
+        evidence.quote,
+        _lines_near_range(source_lines, evidence.start, evidence.end),
+    )
+    if not normalized_quote or quote_match is None:
+        return "quoted text does not match the transcript"
+    if quote_match.end < evidence.start - 1 or quote_match.start > evidence.end + 1:
+        return "quoted text is outside the evidence time range"
+    return None
+
+
 def _validate_analysis(
     analysis: RCMRootAnalysis,
     objectives: list[RCMObjective],
@@ -305,7 +462,6 @@ def _validate_analysis(
         for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript or "")
     }
     source_bounds: dict[str, tuple[float, float]] = {}
-    transcript_lines: dict[str, list[tuple[float, float, str]]] = {}
     for match in _SOURCE_TIMESTAMP_PATTERN.finditer(transcript or ""):
         source_id, *times = match.groups()
         start = _timestamp_seconds(*times[:3])
@@ -315,55 +471,45 @@ def _validate_analysis(
             min(start, current[0]) if current else start,
             max(end, current[1]) if current else end,
         )
-    for line in (transcript or "").splitlines():
-        match = _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
-        if match:
-            values = match.groupdict()
-            start = _timestamp_seconds(
-                values["start"], values["start_minute"], values["start_second"]
-            )
-            end = _timestamp_seconds(
-                values["end"], values["end_minute"], values["end_second"]
-            )
-            transcript_lines.setdefault(values["source_id"], []).append(
-                (start, end, values["text"])
-            )
+    transcript_lines = _transcript_line_index(transcript or "")
 
     evidence_problems: dict[str, list[str]] = {}
-    for result in analysis.results:
-        if _has_classified_findings_without_evidence(result):
+    for index, result in enumerate(analysis.results):
+        if _has_classified_findings_without_evidence(
+            result
+        ) and not result.is_insufficient_evidence:
+            # 待判断（证据不足）行只要求保留已抽取的事实，不强制可核验证据；
+            # 否则模型永远无法为其凑出"证据不足"的原文引用，事实会被整行清空。
             evidence_problems.setdefault(result.objective_no, []).append(
                 "classified findings have no evidence"
             )
+        kept_evidence: list[EvidenceReference] = []
+        dropped_any = False
         for evidence in result.evidence:
-            if not transcript or evidence.source_id not in source_ids:
-                evidence_problems.setdefault(result.objective_no, []).append(
-                    "evidence source is absent from the transcript"
+            problem = _evidence_reference_problem(
+                evidence,
+                transcript,
+                source_ids,
+                source_names,
+                source_bounds,
+                transcript_lines,
+            )
+            if problem is None:
+                kept_evidence.append(evidence)
+            elif result.is_insufficient_evidence:
+                # 待判断行里对不上的引用直接丢弃，保留事实与其余证据，不清空整行。
+                dropped_any = True
+                logger.info(
+                    "Dropped unverifiable evidence for insufficient objective %s (%s).",
+                    result.objective_no,
+                    problem,
                 )
-                continue
-            matching_lines = [
-                text
-                for start, end, text in transcript_lines.get(evidence.source_id, [])
-                if start <= evidence.end and end >= evidence.start
-            ]
-            if (
-                evidence.source_id not in source_names
-                or evidence.source_id not in source_bounds
-                or evidence.start < source_bounds[evidence.source_id][0] - 1
-                or evidence.end > source_bounds[evidence.source_id][1] + 1
-                or not matching_lines
-            ):
-                evidence_problems.setdefault(result.objective_no, []).append(
-                    "evidence timestamps are outside the transcript"
-                )
-                continue
-            normalized_quote = _normalize_evidence_text(evidence.quote)
-            if not normalized_quote or not _quote_matches_transcript(
-                evidence.quote, matching_lines
-            ):
-                evidence_problems.setdefault(result.objective_no, []).append(
-                    "quoted text does not match the transcript"
-                )
+            else:
+                evidence_problems.setdefault(result.objective_no, []).append(problem)
+        if dropped_any:
+            analysis.results[index] = result.model_copy(
+                update={"evidence": kept_evidence}
+            )
         has_diagnosis_contract = bool(
             result.conclusion_status is not None
             or result.is_ai_inferred
@@ -408,10 +554,6 @@ def _validate_analysis(
                     evidence_problems.setdefault(result.objective_no, []).append(
                         "insufficient diagnosis contains a conclusion"
                     )
-                if not result.source_quote_snippets:
-                    evidence_problems.setdefault(result.objective_no, []).append(
-                        "insufficient diagnosis has no source quote snippets"
-                    )
             elif (
                 result.is_ai_inferred
                 or result.source_quote_snippets
@@ -428,15 +570,23 @@ def _validate_analysis(
             result.conclusion_status in {"effective", "deficient"}
             or result.is_insufficient_evidence
         ):
+            if result.is_insufficient_evidence and result.conclusion_status is None:
+                # 待判断行不强制引用通过逐字校验：保留已抽取事实与原话片段，
+                # 交由人工复核；否则待判断结论注定被清空。
+                continue
             evidence_quotes = [
                 _normalize_evidence_text(evidence.quote)
                 for evidence in result.evidence
             ]
+            joined_quotes = "".join(evidence_quotes)
             if any(
                 not _normalize_evidence_text(snippet)
-                or not any(
-                    _normalize_evidence_text(snippet) in quote
-                    for quote in evidence_quotes
+                or not (
+                    any(
+                        _normalize_evidence_text(snippet) in quote
+                        for quote in evidence_quotes
+                    )
+                    or _normalize_evidence_text(snippet) in joined_quotes
                 )
                 for snippet in result.source_quote_snippets
             ):
@@ -508,13 +658,75 @@ def _validate_analysis(
     return analysis
 
 
-def validate_analysis_evidence(
+_EXPORT_ISSUE_LABELS: tuple[tuple[str, str], ...] = (
+    ("classified findings have no evidence", "缺少可回听的录音证据"),
+    ("concluded diagnosis has no source quote snippets", "结论缺少原话片段"),
+    ("concluded diagnosis is also marked as insufficient", "结论与证据不足标记冲突"),
+    ("deficient diagnosis has no defect description", "缺陷结论缺少缺陷描述"),
+    ("deficient status does not match is_deficiency", "缺陷状态与缺陷标记不一致"),
+    ("effective diagnosis contains a defect", "有效结论仍带缺陷字段"),
+    ("insufficient diagnosis contains a conclusion", "待判断行带结论字段"),
+    ("unmentioned objective contains diagnosis data", "未提及行带诊断数据"),
+    ("source quote snippets do not match verified evidence", "原话片段与引文不一致"),
+    ("quoted text does not match the transcript", "引文与逐字稿不一致"),
+    ("evidence is missing a playable source", "证据缺少可播放的来源"),
+    ("evidence timestamp is outside the recording", "证据时间超出录音范围"),
+    ("evidence has an empty quote", "证据引文为空"),
+)
+
+
+def _export_issue_label(message: str) -> str:
+    for prefix, label in _EXPORT_ISSUE_LABELS:
+        if message.startswith(prefix):
+            return label
+    return message
+
+
+def _strip_conclusion_for_export(
+    result: RCMRowAnalysis,
+    labels: list[str],
+) -> RCMRowAnalysis:
+    """Keep the extracted facts, drop the conclusion, and mark the row."""
+
+    return result.model_copy(
+        update={
+            "conclusion_status": None,
+            "is_deficiency": False,
+            "defects_identified": None,
+            "deficiency": "",
+            "updated_status": "",
+            "change_type": "",
+            "control_gap": "",
+            "is_ai_inferred": False,
+            "is_insufficient_evidence": True,
+            "validation_warning": (
+                "导出校验未通过：" + "；".join(labels) + "；已按事实导出，结论待人工复核。"
+            ),
+        }
+    )
+
+
+def sanitize_analysis_for_export(
     analysis: RCMRootAnalysis,
     transcript: str,
-) -> RCMRootAnalysis:
-    results_to_validate = [
-        result for result in analysis.results if not result.manual_review_override
-    ]
+) -> tuple[RCMRootAnalysis, list[dict[str, object]]]:
+    """Re-validate rows for export without refusing the whole workbook.
+
+    Rows that fail verification keep the extracted facts and recording
+    evidence but lose their conclusion fields; they are reported back so the
+    workbook can list them on a "pending manual review" sheet.
+    """
+
+    overrides = {
+        result.objective_no
+        for result in analysis.results
+        if result.manual_review_override
+    }
+    working = RCMRootAnalysis(
+        results=[
+            result for result in analysis.results if not result.manual_review_override
+        ]
+    )
     objectives = [
         RCMObjective(
             objective_no=result.objective_no,
@@ -522,25 +734,81 @@ def validate_analysis_evidence(
             key_procedure="",
             worksheet_row=index,
         )
-        for index, result in enumerate(results_to_validate, start=1)
+        for index, result in enumerate(working.results, start=1)
     ]
-    validated = _validate_analysis(
-        RCMRootAnalysis(results=results_to_validate), objectives, transcript
+    problems: dict[str, list[str]] = {}
+    for _ in range(3):
+        try:
+            working = _validate_analysis(working, objectives, transcript)
+            break
+        except _EvidenceValidationError as exc:
+            if not exc.problems:
+                raise
+            for objective_no, messages in exc.problems.items():
+                bucket = problems.setdefault(objective_no, [])
+                for message in messages:
+                    label = _export_issue_label(message)
+                    if label not in bucket:
+                        bucket.append(label)
+            working = RCMRootAnalysis(
+                results=[
+                    _strip_conclusion_for_export(
+                        result,
+                        problems.get(result.objective_no, []),
+                    )
+                    if result.objective_no in exc.problems
+                    else result
+                    for result in working.results
+                ]
+            )
+
+    by_id = {result.objective_no: result for result in working.results}
+    pending = [
+        {
+            "objective_no": objective_no,
+            "control_objective": by_id[objective_no].control_objective,
+            "problems": labels,
+        }
+        for objective_no, labels in problems.items()
+        if objective_no in by_id
+    ]
+    return (
+        RCMRootAnalysis(
+            results=[
+                original if original.manual_review_override else by_id.get(
+                    original.objective_no, original
+                )
+                for original in analysis.results
+            ]
+        ),
+        pending,
     )
-    validated_by_id = {result.objective_no: result for result in validated.results}
-    original_by_id = {result.objective_no: result for result in analysis.results}
-    return RCMRootAnalysis(
-        results=[
-            original_by_id[result.objective_no]
-            if original_by_id[result.objective_no].manual_review_override
-            else validated_by_id[result.objective_no]
-            for result in analysis.results
-        ]
-    )
+
+
+try:  # Optional dependency: lets traditional/simplified quotes still match.
+    from zhconv import convert as _zhconv_convert
+except ImportError:  # pragma: no cover - only when the package is not installed
+    _zhconv_convert = None
+
+
+@lru_cache(maxsize=4096)
+def _simplified_char(character: str) -> str:
+    if _zhconv_convert is None:
+        return character
+    simplified = _zhconv_convert(character, "zh-cn")
+    # Phrase-level conversions can change the length; keep a 1:1 mapping so the
+    # alignment positions still point at the original transcript characters.
+    return simplified if len(simplified) == 1 else character
+
+
+def _simplify_text(value: str) -> str:
+    if _zhconv_convert is None:
+        return value
+    return "".join(_simplified_char(character) for character in value)
 
 
 def _normalize_evidence_text(value: str) -> str:
-    return re.sub(r"\s+", "", value).casefold()
+    return re.sub(r"\s+", "", _simplify_text(value)).casefold()
 
 
 def _normalize_quote_for_alignment(value: str) -> tuple[str, list[int]]:
@@ -549,7 +817,7 @@ def _normalize_quote_for_alignment(value: str) -> tuple[str, list[int]]:
     for index, character in enumerate(value):
         if character.isspace() or unicodedata.category(character).startswith(("P", "S")):
             continue
-        normalized.append(character.casefold())
+        normalized.append(_simplified_char(character).casefold())
         positions.append(index)
     return "".join(normalized), positions
 
@@ -607,109 +875,326 @@ def _coverage_similarity(needle: str, haystack: str) -> float:
     return matched / len(needle)
 
 
+def _format_evidence_problems(problems: dict[str, list[str]]) -> str:
+    return "; ".join(
+        f"{identifier}: {'/'.join(dict.fromkeys(messages))}"
+        for identifier, messages in sorted(problems.items())
+    )
+
+
+def _format_clock(seconds: float) -> str:
+    total = int(seconds)
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+def _repair_hints(
+    analysis: RCMRootAnalysis,
+    problems: dict[str, list[str]],
+    transcript: str,
+    max_lines_per_objective: int = 4,
+) -> str:
+    """Quote the transcript lines around each failed objective's evidence.
+
+    The repair request used to say only "check the transcript again", so the
+    model paraphrased the quote a second time. Quoting the candidate lines lets
+    it copy the wording instead of rewriting it.
+    """
+    line_index = _transcript_line_index(transcript or "")
+    if not line_index or not problems:
+        return ""
+    results_by_id = {result.objective_no: result for result in analysis.results}
+    sections: list[str] = []
+    for objective_no in sorted(problems):
+        result = results_by_id.get(objective_no)
+        excerpt: list[str] = []
+        if result is not None:
+            for evidence in result.evidence:
+                lines = line_index.get(evidence.source_id, [])
+                if not lines:
+                    continue
+                for line in _lines_near_range(lines, evidence.start, evidence.end):
+                    rendered = (
+                        f"[{_format_clock(line.start)}-{_format_clock(line.end)}] "
+                        f"{line.speaker}: {line.text}"
+                    )
+                    if rendered not in excerpt:
+                        excerpt.append(rendered)
+                if len(excerpt) >= max_lines_per_objective:
+                    break
+        if excerpt:
+            sections.append(
+                f"目标 {objective_no} 引用位置附近的逐字稿原文（请逐字复制，不得改写、"
+                "不得转写为繁体、不得拼接）：\n"
+                + "\n".join(excerpt[:max_lines_per_objective])
+            )
+        else:
+            sections.append(
+                f"目标 {objective_no}：请在逐字稿中定位与该目标直接相关的原文行并逐字复制。"
+            )
+    return (
+        "以下是各失败目标的候选原文，quote 与 source_quote_snippets 必须从这些行逐字复制"
+        "（保留简繁写法、口语、错字与标点），时间戳使用行首标注的时间：\n"
+        + "\n".join(sections)
+    )
+
+
+@dataclass(frozen=True)
+class _TranscriptLine:
+    start: float
+    end: float
+    speaker: str
+    text: str
+
+
+@dataclass(frozen=True)
+class _QuoteMatch:
+    start: float
+    end: float
+    first_index: int
+    last_index: int
+    quote: str
+
+
+def _transcript_line_index(transcript: str) -> dict[str, list[_TranscriptLine]]:
+    index: dict[str, list[_TranscriptLine]] = {}
+    for line in transcript.splitlines():
+        match = _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
+        if not match:
+            continue
+        values = match.groupdict()
+        index.setdefault(values["source_id"], []).append(
+            _TranscriptLine(
+                start=_timestamp_seconds(
+                    values["start"], values["start_minute"], values["start_second"]
+                ),
+                end=_timestamp_seconds(
+                    values["end"], values["end_minute"], values["end_second"]
+                ),
+                speaker=values["speaker"].strip(),
+                text=values["text"],
+            )
+        )
+    for lines in index.values():
+        lines.sort(key=lambda item: (item.start, item.end))
+    return index
+
+
+def _lines_near_range(
+    lines: list[_TranscriptLine],
+    start: float,
+    end: float,
+    padding: int = 2,
+) -> list[_TranscriptLine]:
+    """Return the transcript lines overlapping a range plus a little context."""
+    indices = [
+        index
+        for index, line in enumerate(lines)
+        if line.start <= end and line.end >= start
+    ]
+    if not indices:
+        return []
+    low = max(0, indices[0] - padding)
+    high = min(len(lines) - 1, indices[-1] + padding)
+    return lines[low : high + 1]
+
+
+_QUOTE_PREFIX_PATTERN = re.compile(
+    r"^\s*(?:\[[^\]\r\n]{1,40}\]\s*)?[^:：\r\n]{1,30}[:：]\s*"
+)
+
+_CLOSING_PUNCTUATION = "。．，,、；;：:！!？?…—）)」』”\"'‘’"
+
+
+def _keep_closing_punctuation(text: str, end: int) -> int:
+    """Extend a match end over the punctuation that closes the quoted phrase."""
+    while end < len(text) and text[end] in _CLOSING_PUNCTUATION:
+        end += 1
+    return end
+
+
+@dataclass(frozen=True)
+class _NormalizedLine:
+    line: _TranscriptLine
+    text: str
+    positions: list[int]
+
+
+def _normalize_lines(lines: list[_TranscriptLine]) -> list[_NormalizedLine]:
+    normalized: list[_NormalizedLine] = []
+    for line in lines:
+        text, positions = _normalize_quote_for_alignment(line.text)
+        normalized.append(_NormalizedLine(line=line, text=text, positions=positions))
+    return normalized
+
+
+def _quote_candidates(quote: str) -> list[str]:
+    candidates = [quote]
+    stripped = _QUOTE_PREFIX_PATTERN.sub("", quote, count=1)
+    if stripped and stripped != quote:
+        # Models sometimes prefix the quote with the timestamp or speaker label.
+        candidates.append(stripped)
+    return candidates
+
+
+def _locate_quote(
+    quote: str,
+    lines: list[_TranscriptLine],
+) -> _QuoteMatch | None:
+    """Locate ``quote`` inside consecutive transcript lines.
+
+    Models routinely quote a sentence that ASR split across several segments, so
+    matching each line in isolation rejects genuine verbatim evidence. The result
+    carries the verbatim transcript text so paraphrased quotes can be realigned.
+    """
+    if not quote or not lines:
+        return None
+    normalized = _normalize_lines(lines)
+    for candidate in _quote_candidates(quote):
+        matched = _locate_in_normalized(candidate, normalized)
+        if matched is not None:
+            return matched
+    return None
+
+
+def _locate_in_normalized(
+    quote: str,
+    normalized_lines: list[_NormalizedLine],
+) -> _QuoteMatch | None:
+    normalized_quote = _normalize_alignment_text(quote)
+    if not normalized_quote or not normalized_lines:
+        return None
+
+    for index, entry in enumerate(normalized_lines):
+        offset = entry.text.find(normalized_quote)
+        if offset >= 0:
+            line = entry.line
+            start = entry.positions[offset]
+            end = _keep_closing_punctuation(
+                line.text, entry.positions[offset + len(normalized_quote) - 1] + 1
+            )
+            return _QuoteMatch(
+                start=line.start,
+                end=line.end,
+                first_index=index,
+                last_index=index,
+                quote=line.text[start:end],
+            )
+
+    offsets: list[tuple[int, int]] = []
+    cursor = 0
+    for entry in normalized_lines:
+        offsets.append((cursor, cursor + len(entry.text)))
+        cursor += len(entry.text)
+    joined = "".join(entry.text for entry in normalized_lines)
+    position = joined.find(normalized_quote)
+    if position >= 0:
+        stop = position + len(normalized_quote)
+        slices: list[tuple[int, int, int]] = []
+        for index, (line_start, line_end) in enumerate(offsets):
+            low = max(line_start, position)
+            high = min(line_end, stop)
+            if high <= low:
+                continue
+            positions = normalized_lines[index].positions
+            slices.append(
+                (
+                    index,
+                    positions[low - line_start],
+                    positions[high - line_start - 1] + 1,
+                )
+            )
+        if slices:
+            first, last = slices[0][0], slices[-1][0]
+            last_index, last_start, last_end = slices[-1]
+            slices[-1] = (
+                last_index,
+                last_start,
+                _keep_closing_punctuation(
+                    normalized_lines[last_index].line.text, last_end
+                ),
+            )
+            quote_text = " ".join(
+                normalized_lines[index].line.text[char_start:char_end]
+                for index, char_start, char_end in slices
+            )
+            return _QuoteMatch(
+                start=normalized_lines[first].line.start,
+                end=normalized_lines[last].line.end,
+                first_index=first,
+                last_index=last,
+                quote=quote_text,
+            )
+
+    if len(normalized_quote) >= EVIDENCE_FUZZY_MATCH_MIN_CHARS:
+        for index, entry in enumerate(normalized_lines):
+            if not entry.text:
+                continue
+            if _coverage_similarity(
+                normalized_quote, entry.text
+            ) >= EVIDENCE_FUZZY_MATCH_RATIO:
+                line = entry.line
+                return _QuoteMatch(
+                    start=line.start,
+                    end=line.end,
+                    first_index=index,
+                    last_index=index,
+                    quote=line.text,
+                )
+    return None
+
+
+def _match_quote_to_lines(
+    quote: str,
+    lines: list[tuple[float, float, str]],
+) -> tuple[float, float, int, int] | None:
+    match = _locate_quote(quote, [_as_line(item) for item in lines])
+    if match is None:
+        return None
+    return match.start, match.end, match.first_index, match.last_index
+
+
+def _as_line(item: tuple[float, float, str]) -> _TranscriptLine:
+    return _TranscriptLine(start=item[0], end=item[1], speaker="", text=item[2])
+
+
 def _quote_matches_transcript(quote: str, line_texts: list[str]) -> bool:
     if not quote or not line_texts:
         return False
-    normalized_quote = _normalize_alignment_text(quote)
-    if not normalized_quote:
-        return False
-    fuzzy_enabled = len(normalized_quote) >= EVIDENCE_FUZZY_MATCH_MIN_CHARS
-    for line_text in line_texts:
-        normalized_line = _normalize_alignment_text(line_text)
-        if not normalized_line:
-            continue
-        if normalized_quote in normalized_line:
-            return True
-        if fuzzy_enabled and _coverage_similarity(
-            normalized_quote, normalized_line
-        ) >= EVIDENCE_FUZZY_MATCH_RATIO:
-            return True
-    return False
+    return _locate_quote(quote, [_as_line((0.0, 0.0, text)) for text in line_texts]) is not None
 
 
 def _canonicalize_semantic_evidence(
     summary: InterviewSemanticSummary,
     transcript: str,
 ) -> InterviewSemanticSummary:
-    transcript_lines: dict[str, list[tuple[float, float, str, str]]] = {}
-    for line in transcript.splitlines():
-        match = _TRANSCRIPT_EVIDENCE_PATTERN.match(line)
-        if not match:
-            continue
-        values = match.groupdict()
-        start = _timestamp_seconds(
-            values["start"],
-            values["start_minute"],
-            values["start_second"],
-        )
-        end = _timestamp_seconds(
-            values["end"],
-            values["end_minute"],
-            values["end_second"],
-        )
-        transcript_lines.setdefault(values["source_id"], []).append(
-            (start, end, values["speaker"].strip(), values["text"])
-        )
     source_names = {
         source_id: source_name
         for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript)
     }
 
+    line_index = _transcript_line_index(transcript)
     canonical_facts: list[InterviewFact] = []
     discarded_evidence_count = 0
     for fact in summary.facts:
         canonical_evidence: list[EvidenceReference] = []
         for evidence in fact.evidence:
-            requested_quote, _ = _normalize_quote_for_alignment(evidence.quote)
-            if len(requested_quote) < 2:
+            normalized_quote, _ = _normalize_quote_for_alignment(evidence.quote)
+            if len(normalized_quote) < 2:
                 discarded_evidence_count += 1
                 continue
-            matching_lines: list[
-                tuple[float, float, str, str, int, int]
-            ] = []
-            for start, end, speaker, text in transcript_lines.get(
-                evidence.source_id, []
-            ):
-                normalized_text, positions = _normalize_quote_for_alignment(text)
-                quote_offset = normalized_text.find(requested_quote)
-                if quote_offset < 0:
-                    if len(requested_quote) < EVIDENCE_FUZZY_MATCH_MIN_CHARS or (
-                        _coverage_similarity(
-                            requested_quote, normalized_text
-                        )
-                        < EVIDENCE_FUZZY_MATCH_RATIO
-                    ):
-                        continue
-                    # The quote is verifiably derived from this line but noisy
-                    # ASR text prevented an exact alignment; keep the line so
-                    # the fact is not lost, quoting the original line text.
-                    matching_lines.append((start, end, speaker, text, 0, len(text)))
-                    continue
-                original_start = positions[quote_offset]
-                original_end = positions[quote_offset + len(requested_quote) - 1] + 1
-                matching_lines.append(
-                    (start, end, speaker, text, original_start, original_end)
-                )
-            if not matching_lines:
+            source_lines = line_index.get(evidence.source_id, [])
+            located = _locate_quote(evidence.quote, source_lines)
+            if located is None:
                 discarded_evidence_count += 1
                 continue
-            matching_lines.sort(
-                key=lambda item: (
-                    0
-                    if item[0] <= evidence.end and item[1] >= evidence.start
-                    else 1,
-                    abs((item[0] + item[1]) / 2 - (evidence.start + evidence.end) / 2),
-                )
-            )
-            start, end, speaker, text, quote_start, quote_end = matching_lines[0]
             canonical_evidence.append(
                 EvidenceReference(
                     source_id=evidence.source_id,
                     source_name=source_names.get(evidence.source_id, ""),
-                    start=start,
-                    end=end,
-                    speaker=speaker,
-                    quote=text[quote_start:quote_end],
+                    start=located.start,
+                    end=located.end,
+                    speaker=source_lines[located.first_index].speaker,
+                    quote=located.quote,
                 )
             )
         if canonical_evidence:
@@ -741,7 +1226,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v8",
+        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v9",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -782,7 +1267,7 @@ def _missing_playable_evidence_objectives(
     )
 
 
-def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
+def _has_classified_findings(result: RCMRowAnalysis) -> bool:
     return bool(
         result.current_control_activities
         or result.control_frequency
@@ -796,10 +1281,11 @@ def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
         or result.updated_status
         or result.change_type
         or result.reference
-        or result.updated_status
-        or result.change_type
-        or result.is_deficiency
-    ) and not result.evidence
+    )
+
+
+def _has_classified_findings_without_evidence(result: RCMRowAnalysis) -> bool:
+    return _has_classified_findings(result) and not result.evidence
 
 
 def _clear_unplayable_findings(
@@ -808,6 +1294,7 @@ def _clear_unplayable_findings(
     invalid_objectives: set[str],
     preserve_historical_status: bool,
     warning_prefix: str = "该目标结论未通过录音证据或状态校验，本轮未形成可用结论",
+    keep_facts: bool = False,
 ) -> RCMRootAnalysis:
     cleaned_results = []
     for result in analysis.results:
@@ -815,20 +1302,34 @@ def _clear_unplayable_findings(
             cleaned_results.append(result)
             continue
         updates = {
-            "current_control_activities": "",
-            "control_frequency": "",
-            "walkthrough_document": "",
+            "conclusion_status": None,
             "control_gap": "",
             "deficiency": "",
             "is_deficiency": False,
-            "conclusion_status": None,
             "is_ai_inferred": False,
-            "is_insufficient_evidence": False,
-            "source_quote_snippets": [],
             "defects_identified": None,
-            "reference": "",
-            "evidence": [],
         }
+        if keep_facts:
+            # 有录音可回听时，已抽取的事实（控制活动、频率、走访记录）与
+            # 证据引用保留：它们不构成审计结论，导出时按“事实照写、结论
+            # 留空”处理并列入待复核清单，方便人工回听核对。
+            updates.update(
+                {
+                    "is_insufficient_evidence": True,
+                }
+            )
+        else:
+            updates.update(
+                {
+                    "current_control_activities": "",
+                    "control_frequency": "",
+                    "walkthrough_document": "",
+                    "is_insufficient_evidence": False,
+                    "source_quote_snippets": [],
+                    "reference": "",
+                    "evidence": [],
+                }
+            )
         if not preserve_historical_status:
             updates.update(
                 {
@@ -836,9 +1337,75 @@ def _clear_unplayable_findings(
                 }
             )
         updates.update({"updated_status": "", "change_type": ""})
-        updates["validation_warning"] = warning_prefix
+        if warning_prefix:
+            updates["validation_warning"] = (
+                warning_prefix + "，已保留已抽取的事实与证据，结论待人工复核"
+                if keep_facts
+                else warning_prefix
+            )
+        else:
+            updates["validation_warning"] = ""
         cleaned_results.append(result.model_copy(update=updates))
     return RCMRootAnalysis(results=cleaned_results)
+
+
+def _objectives_missing_frequency(analysis: RCMRootAnalysis) -> set[str]:
+    return {
+        result.objective_no
+        for result in analysis.results
+        if result.conclusion_status in {"effective", "deficient"}
+        and not (result.control_frequency or "").strip()
+    }
+
+
+def _objectives_undecided_with_facts(analysis: RCMRootAnalysis) -> set[str]:
+    """Objectives that extracted both facts but never gave a conclusion."""
+    return {
+        result.objective_no
+        for result in analysis.results
+        if result.conclusion_status is None
+        and not result.validation_warning
+        and (result.current_control_activities or "").strip()
+        and (result.control_frequency or "").strip()
+        and bool(result.evidence)
+    }
+
+
+def _downgrade_missing_frequency(
+    analysis: RCMRootAnalysis,
+    objectives: set[str] | None = None,
+) -> RCMRootAnalysis:
+    """Turn a concluded row without a frequency fact into a pending row.
+
+    The three-state rule requires both the control activity and its frequency
+    before a row can be judged effective or deficient. When the model concludes
+    anyway, keep the extracted facts and verified evidence but drop the
+    conclusion instead of exporting a "compliant" row with an empty frequency.
+    """
+    results = []
+    for result in analysis.results:
+        if (
+            (objectives is None or result.objective_no in objectives)
+            and result.conclusion_status in {"effective", "deficient"}
+            and not (result.control_frequency or "").strip()
+        ):
+            results.append(
+                result.model_copy(
+                    update={
+                        "conclusion_status": None,
+                        "is_deficiency": False,
+                        "defects_identified": None,
+                        "deficiency": "",
+                        "updated_status": "",
+                        "change_type": "",
+                        "is_ai_inferred": False,
+                        "is_insufficient_evidence": True,
+                    }
+                )
+            )
+        else:
+            results.append(result)
+    return RCMRootAnalysis(results=results)
 
 
 def _timestamp_seconds(hours: str, minutes: str, seconds: str) -> float:
@@ -866,6 +1433,8 @@ _FIRST_PASS_INSTRUCTION = (
     "至少一项可核验 evidence；只在完全未提及时 evidence 和 source_quote_snippets 才为空数组。"
     "同一段或多段相关证据可共同支持该目标，不要求每个字段各自对应专属证据。"
     "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎，不推定缺陷等级。"
+    "但 evidence.quote 与 source_quote_snippets 是例外：必须从逐字稿逐字复制原文连续片段，"
+    "保留原文的简体/繁体写法、口语、错字与标点，禁止转写为繁体、禁止概括或改写。"
 )
 
 _INCREMENTAL_INSTRUCTION = (
@@ -878,8 +1447,9 @@ _INCREMENTAL_INSTRUCTION = (
     "change_type（无变动/状态修正/新增缺陷）以及缺陷描述与证据溯源。"
     "不得把历史结论当作新访谈证据。只有当前新访谈中存在与目标相关的可核验录音证据，"
     "才可填写本轮结论、source_quote_snippets 和 evidence；不可因当前片段未提及某事项就推断完整访谈也未提及。"
-    "须依据访谈事实与 RCM 目标判断 effective、deficient 或证据不足；允许有依据的自主逻辑推断并正确标记，"
-    "不得引入法规、行业惯例、外部频率基准或目标未规定的要求。频率未提及本身不能决定有效或缺陷；"
+    "须依据访谈事实与 RCM 目标判断 effective、deficient 或待判断；允许有依据的自主逻辑推断并正确标记，"
+    "不得引入法规、行业惯例、外部频率基准或目标未规定的要求。控制活动与控制频率都涉及才判定有效或缺陷；"
+    "只涉及其一时状态留空、标记 is_insufficient_evidence=true 并填写已涉及的事实；两者都未提及时不输出任何新归类。"
     "只要录音事实足以表明与目标存在差距，不要求受访者直接承认失败。"
     "证据不足时状态留空，完全未提及时不输出任何新归类。历史状态仅可原样填入 historical_status。"
     "每个有归类内容的控制目标至少要有一段与该目标相关且可核验的录音 evidence；"
@@ -887,6 +1457,8 @@ _INCREMENTAL_INSTRUCTION = (
     "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
     "start/end 以秒为单位，不得编造或跨录音拼接；没有新证据时 evidence 使用空数组。"
     "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
+    "但 evidence.quote 与 source_quote_snippets 是例外：必须从逐字稿逐字复制原文连续片段，"
+    "保留原文的简体/繁体写法、口语、错字与标点，禁止转写为繁体、禁止概括或改写。"
 )
 
 _REVIEW_INSTRUCTION = (
@@ -916,26 +1488,43 @@ _OUTPUT_JSON_EXAMPLE = (
 
 _DIAGNOSIS_AND_INFERENCE_RULES = (
     "【诊断与自主推断规则】"
-    "1. 自主推断与标记：当访谈有与控制目标相关的原始内容时，可基于该原文事实及 RCM 明确要求"
+    "1. 自主推断与标记：当访谈同时涉及控制活动与控制频率时，可基于该原文事实及 RCM 明确要求"
     "自主判断 effective 或 deficient。凡结论包含 AI 自主逻辑推断，is_ai_inferred 必须为 true；"
     "结论由受访者原话直接明确陈述时为 false。不得仅凭目标本身、沉默或外部标准下结论；"
-    "没有可核实的相关访谈原文时不得形成结论。频率未提及本身不能决定有效或缺陷。"
-    "2. 有限证据下的推断：若已有相关原话但细节不完整，仍可结合上下文和 RCM 明确要求作合理判断；"
-    "只要结论不是受访者原话直接陈述，就必须将 is_ai_inferred=true，并提供支撑推断的原话片段及可核验录音证据。"
-    "不得把无法核实的摘要内容、模型补写的句子或不存在的引文当作证据。只有相关原话确实过于含糊、"
-    "无法形成合理判断时，才设 conclusion_status=null、is_insufficient_evidence=true、is_ai_inferred=false；"
-    "保留可核实的相关原话和证据，不得用猜测填补内容。"
-    "3. 完全未提及：若当前逐字稿片段完全没有涉及该控制目标，conclusion_status=null，"
-    "is_insufficient_evidence=false，is_ai_inferred=false，source_quote_snippets=[]，evidence=[]；"
-    "所有新归类字段留空，不得无中生有地推断风险或合规。"
+    "没有可核实的相关访谈原文时不得形成结论。"
+    "2. 三态判定（先抽取、后判定，必须严格执行）：对每个控制目标，先判断当前片段是否涉及"
+    "①控制活动（谁做什么、如何执行）与②控制频率（多久一次或触发条件）。"
+    "（a）①②都涉及：必须给出 conclusion_status=effective 或 deficient。"
+    "（b）只涉及其中一个：conclusion_status=null、is_insufficient_evidence=true、is_ai_inferred=false，"
+    "且必须把已涉及的那一项按原话事实写入对应字段（涉及①写 current_control_activities，"
+    "涉及②写 control_frequency），另一项留空；不得因为结论待判定而省略已抽取的事实，"
+    "也不得填写 deficiency、defects_identified、is_deficiency、updated_status 或 change_type。"
+    "（c）①②都没有涉及（完全未提及）：conclusion_status=null、is_insufficient_evidence=false、"
+    "is_ai_inferred=false，source_quote_snippets=[]、evidence=[]，所有新归类字段留空，"
+    "不得无中生有地推断风险或合规。"
+    "原话含糊但仍能识别出控制活动或频率的，必须按（b）处理，不得直接按（c）处理。"
+    "3. 推断与证据边界：若结论不是受访者原话直接陈述，必须将 is_ai_inferred=true，"
+    "并提供支撑推断的原话片段及可核验录音证据。不得把无法核实的摘要内容、模型补写的句子或"
+    "不存在的引文当作证据。"
+    "evidence.quote 与 source_quote_snippets 必须逐字复制逐字稿原文（包括简体/繁体写法、口语、"
+    "错字和标点），即使其余字段需要繁体中文也不得改写或转写引文，否则视为无证据。"
     "4. 有效/缺陷结论：effective 或 deficient 必须有与该目标相关的原始录音 evidence 和"
     "source_quote_snippets；deficient 必须填写 defects_identified 及 control_gap（对照控制目标列出差距）；"
     "status、is_deficiency、updated_status、deficiency、defects_identified、control_gap 必须互相一致。"
     "source_quote_snippets 中每段原话必须能在相应 evidence.quote 及原始逐字稿中找到；"
     "摘要仅辅助理解，不是证据。"
-    "5. 说话人角色与证据归属：提问方（通常为审计人员）提出的问题或引导性陈述不能作为控制活动执行证据；"
-    "被审计对象陈述事实才是控制执行证据。每条 evidence.speaker 应使用逐字稿原始标签（名称/编号）；"
-    "判断是否履行控制活动时，以被审计人陈述的事实为准。"
+    "5. 说话人角色与证据归属：逐字稿说话人标签若明确包含“访谈人”或“被访谈人”，该角色由审计人员指定，必须遵循；"
+    "未指定角色不得仅凭发言次数或说话人编号猜测身份。访谈人的问题或引导性陈述不能作为控制活动执行证据；"
+    "被访谈人陈述的事实才是控制执行证据。每条 evidence.speaker 应使用逐字稿原始标签（名称/编号/角色）；"
+    "6. 引文抄写示例：假设逐字稿有一行「[00:01:13-00:01:18] 被访谈人: 每月由财务经理复核对账单」，"
+    "正确写法 quote=「每月由财务经理复核对账单」；以下写法都会被视为无效证据：概括改写（如「财务每月核对账目」）、"
+    "把简体原文转写成繁体、把不同时间段的句子拼接成一段、把时间戳或说话人标签抄进 quote。"
+    "7. 输出前自检（任一不满足必须修正后再输出）：①每条 evidence.quote 都能在逐字稿中逐字找到，"
+    "且属于该说话人在标注时间内的原文；②start/end 落在该录音的实际时间范围内；"
+    "③effective/deficient 结论必须同时填写控制活动与控制频率，且 deficient 时 defects_identified、"
+    "control_gap、is_deficiency 同时填写且互相一致；"
+    "④is_insufficient_evidence=true 时 conclusion_status 为 null，且不填写缺陷相关字段；"
+    "⑤完全未涉及的目标所有归类字段、evidence 与 source_quote_snippets 均为空。"
 )
 
 _ANALYSIS_SYSTEM_INSTRUCTION = (
@@ -946,7 +1535,7 @@ _ANALYSIS_SYSTEM_INSTRUCTION = (
     "必须遵循用户消息中的证据规则：原始逐字稿是唯一审计证据，摘要仅用于理解；"
     "只有存在可核实且与目标相关的原文证据时，才可判断 effective 或 deficient。"
     "可基于相关原文和 RCM 明确要求自主推理，但任何含 AI 推理的结论必须标记 "
-    "is_ai_inferred=true；原文含糊到无法合理判断时留空状态并标记证据不足；"
+    "is_ai_inferred=true；只能抽取到控制活动或控制频率之一时留空状态、标记证据不足并保留已抽取的事实；"
     "完全未提及不得推断。"
 )
 
@@ -1000,8 +1589,11 @@ def _build_analysis_prompt(
         "或说明，格式如下："
         f"{_OUTPUT_JSON_EXAMPLE}. "
         "evidence 必须为数组；每项只引用同一 source_id 中实际出现的时间范围，speaker 为说话人、"
-        "quote 必须是该说话人在对应时间范围内的逐字稿原文，不可改写或编造。"
+        "quote 必须是该说话人在对应时间范围内的逐字稿原文，不可改写、概括、转写为繁体或编造。"
         "每个有归类内容的控制目标至少提供一段相关录音证据即可，不要求每个字段各自对应专属证据。"
+        "若同一控制目标有多个候选录音来源，优先采用最直接、具体且可核验的来源；"
+        "重复表达同一事实时只保留最清晰的一处，互补且共同支撑控制判断的证据可保留多处。"
+        "不得为了减少来源而丢弃必要的互补证据。"
         "validation_warning 是后端专用字段，模型必须留空。所有文字字段均必须存在且为字串；"
         "没有适用内容时使用空字串，"
         "不要填写「未提及」或自行添加解释；is_deficiency 必须为 JSON 布林值。字段分别对应 RCM "
@@ -1027,9 +1619,10 @@ def _build_analysis_prompt(
             + "\n</speaker_roster>"
         )
         parts.append(
-            "上表是本片段中出现的说话人清单及其发言条数。请在判断控制活动是否实际执行时，"
-            "区分提问方（通常为审计人员）与被审计对象：提问方的问题、假设或引导语不得作为控制执行证据，"
-            "被审计对象对实际做法的陈述才是证据。evidence.speaker 请使用清单中的原始标注。"
+            "上表是本片段中出现的说话人清单及其发言条数。若说话人标签明确包含“访谈人”或“被访谈人”，"
+            "该角色由审计人员指定，必须优先遵循；未指定角色时不得仅凭发言次数或说话人编号猜测身份。"
+            "提问方的问题、假设或引导语不得作为控制执行证据；访谈人的问题不能作为控制执行证据，"
+            "被访谈人对实际做法的陈述才是控制执行证据。evidence.speaker 请使用逐字稿中的完整原始说话人标签。"
         )
     if semantic_summary and semantic_summary.facts:
         parts.append(
@@ -1289,6 +1882,7 @@ def _summarize_transcript_chunk(
                 messages=messages,
                 response_format={"type": "json_object"},
                 stream=provider == "qwen",
+                extra_body=_qwen_extra_body() if provider == "qwen" else None,
             )
             if provider == "qwen":
                 content_parts: list[str] = []
@@ -1422,6 +2016,9 @@ def _analyze_rcm_batch(
     progress_callback: Callable[[int, str], None] | None = None,
     warning_callback: Callable[[str], None] | None = None,
     semantic_summary: InterviewSemanticSummary | None = None,
+    *,
+    timeout_override_seconds: int | None = None,
+    allow_decision_repair: bool = False,
 ) -> RCMRootAnalysis:
     if progress_callback:
         progress_callback(10, "正在整理 RCM 控制目标与访谈证据")
@@ -1449,7 +2046,7 @@ def _analyze_rcm_batch(
             for result in cached_rows.values():
                 if result.validation_warning:
                     warning_callback(result.validation_warning)
-        return _validate_analysis(
+        validated = _validate_analysis(
             RCMRootAnalysis(
                 results=[
                     cached_rows[objective.objective_no]
@@ -1459,9 +2056,16 @@ def _analyze_rcm_batch(
             original_objectives,
             transcript,
         )
+        missing_frequency = _objectives_missing_frequency(validated)
+        if missing_frequency and warning_callback:
+            warning_callback(
+                "以下目标结论缺少控制频率，已降级为待判断并保留控制活动与证据："
+                + "、".join(sorted(missing_frequency))
+            )
+        return _downgrade_missing_frequency(validated)
     objectives = uncached_objectives
     provider, api_key, base_url, model = _client_settings()
-    timeout_seconds = _llm_timeout_seconds()
+    timeout_seconds = timeout_override_seconds or _llm_timeout_seconds()
     prompt = _build_analysis_prompt(
         objectives,
         transcript,
@@ -1497,16 +2101,9 @@ def _analyze_rcm_batch(
                     messages=messages,
                     response_format={"type": "json_object"},
                     stream=True,
+                    extra_body=_qwen_extra_body(),
                 )
-                content_parts: list[str] = []
-                with response_stream as stream:
-                    for chunk in stream:
-                        if not chunk.choices:
-                            continue
-                        content = chunk.choices[0].delta.content
-                        if content:
-                            content_parts.append(content)
-                content = "".join(content_parts)
+                content = _consume_stream_with_deadline(response_stream, timeout_seconds)
                 if not content:
                     raise LLMAnalysisError("The Qwen model did not return a JSON analysis.")
                 if progress_callback:
@@ -1529,10 +2126,16 @@ def _analyze_rcm_batch(
                 return unthrottled_request_analysis()
 
         def request_analysis_with_retries() -> RCMRootAnalysis | None:
-            return _request_with_retries(provider, request_analysis)
+            return _request_with_retries(
+                provider, request_analysis, deadline_attempts=0
+            )
 
         analysis = request_analysis_with_retries()
-        if analysis is not None:
+        repair_attempts = 0
+        while analysis is not None:
+            _repair_diagnosis_contract(
+                _canonicalize_analysis_evidence(analysis, transcript)
+            )
             try:
                 _validate_analysis(analysis, objectives, transcript)
             except _EvidenceValidationError as exc:
@@ -1542,8 +2145,36 @@ def _analyze_rcm_batch(
                     _INVALID_DIAGNOSIS_ERROR,
                 }:
                     raise
+                if repair_attempts >= EVIDENCE_REPAIR_ATTEMPTS:
+                    invalid_objectives = set(exc.problems)
+                    logger.warning(
+                        "Clearing unsupported RCM findings after evidence repair: %s (%s)",
+                        ", ".join(sorted(invalid_objectives)),
+                        _format_evidence_problems(exc.problems),
+                    )
+                    if warning_callback:
+                        warning_callback(
+                            "该目标结论未通过录音证据或状态校验，本轮未形成可用结论："
+                            + "、".join(sorted(invalid_objectives))
+                        )
+                    analysis = _clear_unplayable_findings(
+                        analysis,
+                        invalid_objectives=invalid_objectives,
+                        preserve_historical_status=bool(historical_rcm),
+                        keep_facts=bool(transcript.strip()),
+                    )
+                    break
+                repair_attempts += 1
                 if progress_callback:
                     progress_callback(85, "证据校验未通过，模型正在纠正分析结果")
+                logger.warning(
+                    "%s evidence validation failed; asking the model to repair "
+                    "(attempt %d/%d): %s",
+                    provider,
+                    repair_attempts,
+                    EVIDENCE_REPAIR_ATTEMPTS,
+                    _format_evidence_problems(exc.problems),
+                )
                 messages.extend(
                     [
                         {"role": "assistant", "content": analysis.model_dump_json()},
@@ -1561,39 +2192,148 @@ def _analyze_rcm_batch(
                                 "若属于证据不足分支，必须保留相关原话片段和可核验证据并将 "
                                 "is_insufficient_evidence 设为 true；不得将其改成缺陷或合规结论。"
                                 "仍须严格遵守原输出 schema 和控制目标顺序。"
+                                + (
+                                    "\n" + _repair_hints(analysis, exc.problems, transcript)
+                                    if transcript
+                                    else ""
+                                )
                             ),
                         },
                     ]
                 )
                 analysis = request_analysis_with_retries()
-                if analysis is not None:
-                    try:
-                        _validate_analysis(analysis, objectives, transcript)
-                    except _EvidenceValidationError as retry_error:
-                        invalid_objectives = set(retry_error.problems)
-                        logger.warning(
-                            "Clearing unsupported RCM findings after evidence repair: %s",
-                            ", ".join(sorted(invalid_objectives)),
+                continue
+
+            missing_frequency = _objectives_missing_frequency(analysis)
+            undecided = (
+                _objectives_undecided_with_facts(analysis)
+                if allow_decision_repair
+                else set()
+            )
+            if not missing_frequency and not undecided:
+                break
+            if repair_attempts >= EVIDENCE_REPAIR_ATTEMPTS:
+                if missing_frequency:
+                    logger.warning(
+                        "Downgrading concluded diagnoses without control frequency "
+                        "to pending: %s",
+                        ", ".join(sorted(missing_frequency)),
+                    )
+                    if warning_callback:
+                        warning_callback(
+                            "以下目标结论缺少控制频率，已降级为待判断并保留控制活动与证据："
+                            + "、".join(sorted(missing_frequency))
                         )
-                        if warning_callback:
-                            warning_callback(
-                                "该目标结论未通过录音证据或状态校验，本轮未形成可用结论："
-                                + "、".join(sorted(invalid_objectives))
-                            )
-                        analysis = _clear_unplayable_findings(
+                    analysis = _downgrade_missing_frequency(analysis)
+                if undecided:
+                    logger.warning(
+                        "Keeping undecided objectives with complete facts for "
+                        "manual review: %s",
+                        ", ".join(sorted(undecided)),
+                    )
+                    if warning_callback:
+                        warning_callback(
+                            "以下目标已具备控制活动与频率但未给出结论，已保留为待定性："
+                            + "、".join(sorted(undecided))
+                        )
+                break
+            repair_attempts += 1
+            if missing_frequency:
+                if progress_callback:
+                    progress_callback(85, "结论缺少控制频率，模型正在补充或降级")
+                logger.warning(
+                    "%s concluded diagnosis lacks control frequency; asking the "
+                    "model to repair (attempt %d/%d): %s",
+                    provider,
+                    repair_attempts,
+                    EVIDENCE_REPAIR_ATTEMPTS,
+                    ", ".join(sorted(missing_frequency)),
+                )
+                repair_prompt = (
+                    "以下控制目标给出了 effective/deficient 结论，但 control_frequency 为空："
+                    + "、".join(sorted(missing_frequency))
+                    + "。有效或缺陷结论必须同时具备控制活动与控制频率两项事实。"
+                    "请从逐字稿中找出明确的频率原文并填写，不得自行补全、"
+                    "不得使用行业惯例或外部基准；若逐字稿未提及频率，"
+                    "请将该目标 conclusion_status 设为 null、is_deficiency 设为 false、"
+                    "defects_identified 与 deficiency 留空、updated_status 与 change_type 留空，"
+                    "is_insufficient_evidence 设为 true，并保留已抽取的控制活动、"
+                    "原话片段和可核验证据。仍须严格遵守原输出 schema 和控制目标顺序。"
+                    + (
+                        "\n"
+                        + _repair_hints(
                             analysis,
-                            invalid_objectives=invalid_objectives,
-                            preserve_historical_status=bool(historical_rcm),
+                            {
+                                objective_no: ["control_frequency is empty"]
+                                for objective_no in missing_frequency
+                            },
+                            transcript,
                         )
+                        if transcript
+                        else ""
+                    )
+                )
+            else:
+                if progress_callback:
+                    progress_callback(85, "事实齐全但缺少结论，模型正在补判")
+                logger.warning(
+                    "%s objectives extracted both facts without a conclusion; "
+                    "asking the model to decide (attempt %d/%d): %s",
+                    provider,
+                    repair_attempts,
+                    EVIDENCE_REPAIR_ATTEMPTS,
+                    ", ".join(sorted(undecided)),
+                )
+                repair_prompt = (
+                    "以下控制目标已同时抽取到控制活动与控制频率，但 conclusion_status 为空："
+                    + "、".join(sorted(undecided))
+                    + "。按证据规则，两者都涉及时必须给出 effective 或 deficient 结论。"
+                    "请基于已抽取事实和逐字稿直接定性，并将 is_insufficient_evidence 设为 false；"
+                    "deficient 时同时填写 defects_identified、control_gap 与 is_deficiency；"
+                    "effective 时不得保留缺陷字段。若证据确实不足以定性，"
+                    "请保持 conclusion_status 为 null、is_insufficient_evidence 设为 true，"
+                    "并在 control_gap 中说明缺口位置，不得凭活动与频率齐全就推定合规。"
+                    "仍须严格遵守原输出 schema 和控制目标顺序。"
+                    + (
+                        "\n"
+                        + _repair_hints(
+                            analysis,
+                            {
+                                objective_no: [
+                                    "conclusion is missing although both facts exist"
+                                ]
+                                for objective_no in undecided
+                            },
+                            transcript,
+                        )
+                        if transcript
+                        else ""
+                    )
+                )
+            messages.extend(
+                [
+                    {"role": "assistant", "content": analysis.model_dump_json()},
+                    {"role": "user", "content": repair_prompt},
+                ]
+            )
+            analysis = request_analysis_with_retries()
     except APITimeoutError as exc:
         logger.error(
             "%s analysis request timed out after %s seconds.",
             provider,
             timeout_seconds,
         )
-        raise LLMAnalysisError(
+        raise _BatchTimeoutError(
             f"{provider} 分析请求超过 {timeout_seconds} 秒仍未完成。"
-            "请检查网络或模型服务状态；系统已自动拆分较长访谈，请稍后重试。"
+        ) from exc
+    except _StreamDeadlineExceeded as exc:
+        logger.error(
+            "%s streaming response exceeded the %gs total time limit.",
+            provider,
+            exc.seconds,
+        )
+        raise _BatchTimeoutError(
+            f"{provider} 分析响应超过 {exc.seconds:g} 秒总时长上限。"
         ) from exc
     except APIStatusError as exc:
         logger.error(
@@ -1657,7 +2397,9 @@ def _analyze_rcm_batch(
 
     if analysis is None:
         raise LLMAnalysisError(f"The {provider} model did not return a structured RCM analysis.")
-    validated = _validate_analysis(analysis, objectives, transcript)
+    validated = _downgrade_missing_frequency(
+        _validate_analysis(analysis, objectives, transcript)
+    )
     for objective, result in zip(objectives, validated.results, strict=True):
         fingerprint, _ = cache_entries[objective.objective_no]
         _cache_analysis(fingerprint, result)
@@ -1668,7 +2410,7 @@ def _analyze_rcm_batch(
             for result in validated.results
         },
     }
-    return _validate_analysis(
+    combined = _validate_analysis(
         RCMRootAnalysis(
             results=[
                 combined_rows[objective.objective_no]
@@ -1678,13 +2420,21 @@ def _analyze_rcm_batch(
         original_objectives,
         transcript,
     )
+    missing_frequency = _objectives_missing_frequency(combined)
+    if missing_frequency and warning_callback:
+        warning_callback(
+            "以下目标结论缺少控制频率，已降级为待判断并保留控制活动与证据："
+            + "、".join(sorted(missing_frequency))
+        )
+    return _downgrade_missing_frequency(combined)
 
 
 def _split_transcript(transcript: str) -> list[str]:
+    max_chars = _chunk_max_chars()
     lines = [
         fragment
         for line in transcript.splitlines()
-        for fragment in _split_oversized_line(line)
+        for fragment in _split_oversized_line(line, max_chars)
     ]
     if not lines:
         return [transcript]
@@ -1696,7 +2446,7 @@ def _split_transcript(transcript: str) -> list[str]:
         chunk_chars = 0
         while end < len(lines):
             line_chars = len(lines[end]) + (1 if end > start else 0)
-            if end > start and chunk_chars + line_chars > TRANSCRIPT_CHUNK_MAX_CHARS:
+            if end > start and chunk_chars + line_chars > max_chars:
                 break
             chunk_chars += line_chars
             end += 1
@@ -1708,14 +2458,14 @@ def _split_transcript(transcript: str) -> list[str]:
     return chunks
 
 
-def _split_oversized_line(line: str) -> list[str]:
-    if len(line) <= TRANSCRIPT_CHUNK_MAX_CHARS:
+def _split_oversized_line(line: str, max_chars: int) -> list[str]:
+    if len(line) <= max_chars:
         return [line]
 
     match = _TRANSCRIPT_LINE_PATTERN.match(line)
     prefix = match.group("prefix") if match else ""
     text = match.group("text") if match else line
-    fragment_size = TRANSCRIPT_CHUNK_MAX_CHARS - len(prefix)
+    fragment_size = max_chars - len(prefix)
     if fragment_size <= 0:
         return [line]
 
@@ -1854,6 +2604,24 @@ def _merge_analysis_rows(
     if _frequency_was_not_reported(merged.control_frequency):
         merged = merged.model_copy(update={"control_frequency": ""})
     if (
+        merged.conclusion_status is None
+        and not merged.is_insufficient_evidence
+        and not merged.validation_warning
+        and not merged.is_ai_inferred
+        and not merged.is_deficiency
+        and not (merged.updated_status or "").strip()
+        and (merged.current_control_activities or "").strip()
+        and (merged.control_frequency or "").strip()
+    ):
+        # 活动和频率分别来自不同片段、合并后才齐全：这行已不属于“证据不足”，
+        # 而是“事实齐全、结论缺失”，统一标为待判断（待定性）交由人工复核，
+        # 避免落到“未识别到缺陷”的默认展示。
+        merged = merged.model_copy(update={"is_insufficient_evidence": True})
+    if merged.conclusion_status is not None and _has_classified_findings(merged):
+        # A verified conclusion from another transcript chunk supersedes the
+        # "no usable conclusion" note left by a chunk that failed validation.
+        merged = merged.model_copy(update={"validation_warning": ""})
+    if (
         not merged.control_frequency
         and merged.conclusion_status is None
         and not merged.is_insufficient_evidence
@@ -1890,6 +2658,8 @@ def _run_analysis_request(
     historical_rcm: str | None = None,
     warning_callback: Callable[[str], None] | None = None,
     semantic_summary: InterviewSemanticSummary | None = None,
+    *,
+    allow_split: bool = True,
 ) -> RCMRootAnalysis:
     try:
         return _analyze_rcm_batch(
@@ -1906,6 +2676,92 @@ def _run_analysis_request(
                 else None
             ),
             semantic_summary,
+            allow_decision_repair=transcript_chunk_count == 1,
+        )
+    except _BatchTimeoutError as exc:
+        if not allow_split or len(objective_batch) <= 1:
+            escalated_error: LLMAnalysisError = exc
+            base_timeout = _llm_timeout_seconds()
+            escalation = _timeout_escalation()
+            attempts = _timeout_retry_attempts()
+            for attempt in range(1, attempts + 1):
+                escalated_timeout = int(round(base_timeout * (escalation ** attempt)))
+                logger.warning(
+                    "RCM analysis batch timed out (%s); retrying with a longer %ds "
+                    "timeout (attempt %d/%d).",
+                    escalated_error,
+                    escalated_timeout,
+                    attempt,
+                    attempts,
+                )
+                if progress_callback:
+                    progress_callback(35, "模型响应超时，正在延长超时时间重试")
+                try:
+                    return _analyze_rcm_batch(
+                        objective_batch,
+                        transcript_chunk,
+                        historical_rcm,
+                        progress_callback,
+                        (
+                            lambda message: warning_callback(
+                                f"访谈片段 {transcript_index + 1}/{transcript_chunk_count}、"
+                                f"控制目标批次 {objective_index + 1}/{objective_batch_count}：{message}"
+                            )
+                            if warning_callback
+                            else None
+                        ),
+                        semantic_summary,
+                        timeout_override_seconds=escalated_timeout,
+                        allow_decision_repair=transcript_chunk_count == 1,
+                    )
+                except _BatchTimeoutError as retry_exc:
+                    escalated_error = retry_exc
+            raise LLMAnalysisError(
+                f"第 {transcript_index + 1}/{transcript_chunk_count} 个访谈片段、"
+                f"第 {objective_index + 1}/{objective_batch_count} 批控制目标分析失败：{escalated_error}。"
+                "该批已无法继续拆分，延长超时重试后仍未完成；请稍后重新分析，"
+                "已完成的批次会直接复用缓存。"
+            ) from escalated_error
+        midpoint = len(objective_batch) // 2
+        logger.warning(
+            "RCM analysis batch timed out (%s); retrying as two smaller batches of "
+            "%d and %d objective(s).",
+            exc,
+            midpoint,
+            len(objective_batch) - midpoint,
+        )
+        if progress_callback:
+            progress_callback(35, "模型响应超时，正在拆小批次重试")
+        halves = [
+            _run_analysis_request(
+                transcript_index,
+                objective_index,
+                transcript_chunk,
+                objective_batch[:midpoint],
+                transcript_chunk_count,
+                objective_batch_count,
+                progress_callback,
+                historical_rcm,
+                warning_callback,
+                semantic_summary,
+                allow_split=False,
+            ),
+            _run_analysis_request(
+                transcript_index,
+                objective_index,
+                transcript_chunk,
+                objective_batch[midpoint:],
+                transcript_chunk_count,
+                objective_batch_count,
+                progress_callback,
+                historical_rcm,
+                warning_callback,
+                semantic_summary,
+                allow_split=False,
+            ),
+        ]
+        return RCMRootAnalysis(
+            results=[row for half in halves for row in half.results]
         )
     except LLMAnalysisError as exc:
         raise LLMAnalysisError(
@@ -2010,10 +2866,34 @@ def _run_analysis_requests_concurrently(
 
     collected: list[tuple[int, int, RCMRootAnalysis]] = []
     executor = ThreadPoolExecutor(max_workers=concurrency)
-    futures = [executor.submit(run_request, request) for request in requests]
+    submitted = {
+        executor.submit(run_request, request): request for request in requests
+    }
+    failures: list[tuple[_AnalysisRequest, LLMAnalysisError]] = []
     try:
-        for future in as_completed(futures):
-            transcript_index, objective_index, partial_analysis = future.result()
+        for future in as_completed(submitted):
+            request = submitted[future]
+            try:
+                transcript_index, objective_index, partial_analysis = future.result()
+            except LLMAnalysisError as exc:
+                logger.error(
+                    "RCM analysis batch failed: transcript chunk %d/%d, objective "
+                    "batch %d/%d, %d objective(s): %s",
+                    request.transcript_index + 1,
+                    transcript_chunk_count,
+                    request.objective_index + 1,
+                    batches_per_chunk.get(request.transcript_index, 1),
+                    len(request.objective_batch),
+                    exc,
+                )
+                failures.append((request, exc))
+                with state_lock:
+                    completed_count += 1
+                publish_progress(
+                    min(99, int((completed_count / total_requests) * 100)),
+                    f"已完成 {completed_count}/{total_requests} 个分析任务",
+                )
+                continue
             with state_lock:
                 completed_count += 1
             publish_progress(
@@ -2044,6 +2924,10 @@ def _run_analysis_requests_concurrently(
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
+    if failures and not collected:
+        # Nothing usable came back, so surface the real error instead of a blank report.
+        raise failures[0][1]
+
     # Merge in the original deterministic order (transcript chunk, then objective
     # batch) so concurrent completion order cannot change the reported text.
     collected.sort(key=lambda item: (item[0], item[1]))
@@ -2052,6 +2936,43 @@ def _run_analysis_requests_concurrently(
         for result in partial_analysis.results:
             partial_rows[result.objective_no].append(result)
             merged_results.append(result)
+
+    for request, exc in failures:
+        for objective in request.objective_batch:
+            identifier = objective.objective_no
+            if partial_rows[identifier]:
+                # Another chunk already produced a usable result for this objective.
+                continue
+            partial_rows[identifier].append(
+                RCMRowAnalysis(
+                    objective_no=identifier,
+                    current_control_activities="",
+                    control_frequency="",
+                    walkthrough_document="",
+                    control_gap="",
+                    deficiency="",
+                    is_deficiency=False,
+                    reference="",
+                    validation_warning=(
+                        "模型分析批次未完成（"
+                        + str(exc)
+                        + "），本次未形成结论；可直接重新分析，已完成的批次会复用缓存。"
+                    ),
+                )
+            )
+    if failures and warning_callback:
+        affected = sorted(
+            {
+                objective.objective_no
+                for request, _ in failures
+                for objective in request.objective_batch
+            }
+        )
+        warning_callback(
+            f"{len(failures)} 个分析批次未完成，涉及控制目标 "
+            + "、".join(affected)
+            + "；这些目标本次留空，可直接重新分析补齐（已完成的批次会复用缓存）。"
+        )
     return merged_results
 
 
@@ -2102,12 +3023,13 @@ def _build_routed_requests(
             if 0 <= chunk_index < len(transcript_chunks):
                 chunk_objectives[chunk_index].append(objective)
     requests: list[_AnalysisRequest] = []
+    objectives_per_request = _objectives_per_request()
     for transcript_index, chunk_objs in chunk_objectives.items():
         if not chunk_objs:
             continue
         batches = [
-            chunk_objs[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
-            for index in range(0, len(chunk_objs), OBJECTIVES_PER_ANALYSIS_REQUEST)
+            chunk_objs[index : index + objectives_per_request]
+            for index in range(0, len(chunk_objs), objectives_per_request)
         ]
         for objective_index, objective_batch in enumerate(batches):
             requests.append(
@@ -2139,10 +3061,11 @@ def _build_fallback_requests(
                 continue
             chunk_objectives.setdefault(chunk_index, []).append(objective)
     requests: list[_AnalysisRequest] = []
+    objectives_per_request = _objectives_per_request()
     for transcript_index, chunk_objs in chunk_objectives.items():
         batches = [
-            chunk_objs[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
-            for index in range(0, len(chunk_objs), OBJECTIVES_PER_ANALYSIS_REQUEST)
+            chunk_objs[index : index + objectives_per_request]
+            for index in range(0, len(chunk_objs), objectives_per_request)
         ]
         for offset, objective_batch in enumerate(batches):
             requests.append(
@@ -2158,35 +3081,497 @@ def _build_fallback_requests(
 
 
 
-def analyze_rcm(
+def _canonicalize_analysis_evidence(
+    analysis: RCMRootAnalysis,
+    transcript: str,
+) -> RCMRootAnalysis:
+    """Rewrite evidence quotes to verbatim transcript text where possible.
+
+    Models frequently paraphrase or slightly mistype a quote while still pointing
+    at the right second of audio. Realigning to the transcript keeps the audit
+    trail exact and stops recoverable findings from being discarded.
+    """
+    if not transcript:
+        return analysis
+    line_index = _transcript_line_index(transcript)
+    if not line_index:
+        return analysis
+    source_names = {
+        source_id: source_name
+        for source_id, source_name in _SOURCE_NAME_PATTERN.findall(transcript)
+    }
+    normalized_by_source: dict[str, list[_NormalizedLine]] = {}
+    for result in analysis.results:
+        realigned: list[EvidenceReference] = []
+        for evidence in result.evidence:
+            lines = line_index.get(evidence.source_id, [])
+            if not lines:
+                realigned.append(evidence)
+                continue
+            normalized = normalized_by_source.get(evidence.source_id)
+            if normalized is None:
+                normalized = _normalize_lines(lines)
+                normalized_by_source[evidence.source_id] = normalized
+            located = _locate_quote_near(
+                evidence.quote, normalized, evidence.start, evidence.end
+            )
+            if located is None:
+                located = _locate_paraphrase(
+                    evidence.quote,
+                    _lines_near_range(lines, evidence.start, evidence.end),
+                )
+                if located is not None:
+                    logger.info(
+                        "Realigned a paraphrased evidence quote for objective %s to the "
+                        "transcript wording at %.1f-%.1fs.",
+                        result.objective_no,
+                        located.start,
+                        located.end,
+                    )
+            if located is None:
+                # 全文兜底：引文内容正确但时间戳标错时，仍能在整段录音里对上，
+                # 用匹配到的真实行时间纠正 start/end（只纠正元数据，不改文本）。
+                located = _locate_paraphrase(evidence.quote, lines)
+                if located is not None:
+                    logger.info(
+                        "Realigned a paraphrased evidence quote for objective %s to the "
+                        "transcript wording at %.1f-%.1fs (full source search).",
+                        result.objective_no,
+                        located.start,
+                        located.end,
+                    )
+            if located is not None:
+                updates: dict[str, object] = {}
+                if located.quote != evidence.quote:
+                    updates["quote"] = located.quote
+                if located.start != evidence.start:
+                    updates["start"] = located.start
+                if located.end != evidence.end:
+                    updates["end"] = located.end
+                if not evidence.speaker:
+                    updates["speaker"] = lines[located.first_index].speaker
+                if updates:
+                    evidence = evidence.model_copy(update=updates)
+            if not evidence.source_name and evidence.source_id in source_names:
+                evidence = evidence.model_copy(
+                    update={"source_name": source_names[evidence.source_id]}
+                )
+            realigned.append(evidence)
+        result.evidence = realigned
+    return analysis
+
+
+def _locate_quote_near(
+    quote: str,
+    normalized: list[_NormalizedLine],
+    start: float,
+    end: float,
+) -> _QuoteMatch | None:
+    """Prefer a match close to the claimed timestamps, then widen the search."""
+    if not quote or not normalized:
+        return None
+    candidates = _quote_candidates(quote)
+    overlapping = [
+        index
+        for index, entry in enumerate(normalized)
+        if entry.line.start <= end and entry.line.end >= start
+    ]
+    for padding in (2, 8, 20, None):
+        offset = 0
+        if padding is None:
+            window = normalized
+        elif overlapping:
+            low = max(0, overlapping[0] - padding)
+            high = min(len(normalized) - 1, overlapping[-1] + padding)
+            window = normalized[low : high + 1]
+            offset = low
+        else:
+            window = normalized[:1]
+        for candidate in candidates:
+            match = _locate_in_normalized(candidate, window)
+            if match is not None:
+                return _QuoteMatch(
+                    start=match.start,
+                    end=match.end,
+                    first_index=match.first_index + offset,
+                    last_index=match.last_index + offset,
+                    quote=match.quote,
+                )
+    return None
+
+
+def _locate_paraphrase(
+    quote: str,
+    lines: list[_TranscriptLine],
+    threshold: float = EVIDENCE_PARAPHRASE_MATCH_RATIO,
+) -> _QuoteMatch | None:
+    """Best-effort alignment for a quote that rewrote the transcript wording."""
+    normalized_quote = _normalize_alignment_text(quote)
+    if len(normalized_quote) < EVIDENCE_FUZZY_MATCH_MIN_CHARS:
+        return None
+    best: tuple[float, int] | None = None
+    for index, line in enumerate(lines):
+        normalized_line = _normalize_alignment_text(line.text)
+        if len(normalized_line) < EVIDENCE_PARAPHRASE_MIN_CHARS:
+            continue
+        # Measure how much of the transcript line the quote reproduces, so a
+        # faithful quote with a few extra words still realigns.
+        score = _coverage_similarity(normalized_line, normalized_quote)
+        if score < threshold:
+            continue
+        if best is None or score > best[0]:
+            best = (score, index)
+    if best is None:
+        return None
+    _score, index = best
+    line = lines[index]
+    return _QuoteMatch(
+        start=line.start,
+        end=line.end,
+        first_index=index,
+        last_index=index,
+        quote=line.text,
+    )
+
+
+def _repair_diagnosis_contract(
+    analysis: RCMRootAnalysis,
+) -> RCMRootAnalysis:
+    """Apply mechanical fixes so consistent findings are not discarded.
+
+    These repairs never invent content: every derived field reuses the model's
+    own verified quotes or already-filled text.
+    """
+    for index, result in enumerate(analysis.results):
+        updates: dict[str, object] = {}
+        status = result.conclusion_status
+        quotes = [
+            evidence.quote
+            for evidence in result.evidence
+            if _normalize_evidence_text(evidence.quote)
+        ]
+        if status in {"effective", "deficient"}:
+            if result.is_insufficient_evidence:
+                updates["is_insufficient_evidence"] = False
+            if status == "effective":
+                if (
+                    result.defects_identified
+                    or result.deficiency
+                    or result.is_deficiency
+                ):
+                    updates.update(
+                        {
+                            "defects_identified": None,
+                            "deficiency": "",
+                            "is_deficiency": False,
+                        }
+                    )
+            elif not result.is_deficiency:
+                updates["is_deficiency"] = True
+            if status == "deficient" and not result.defects_identified:
+                fallback = result.control_gap or result.deficiency
+                if _has_meaningful_control_gap(fallback):
+                    updates["defects_identified"] = fallback
+        elif result.is_insufficient_evidence and not (
+            (result.current_control_activities or "").strip()
+            or (result.control_frequency or "").strip()
+        ):
+            # Rule (c): nothing was extracted, so the row is "not mentioned"
+            # rather than "pending" -- drop the leftover snippets and quotes.
+            updates.update(
+                {
+                    "is_insufficient_evidence": False,
+                    "is_ai_inferred": False,
+                    "is_deficiency": False,
+                    "defects_identified": None,
+                    "deficiency": "",
+                    "updated_status": "",
+                    "change_type": "",
+                    "control_gap": "",
+                    "walkthrough_document": "",
+                    "reference": "",
+                    "source_quote_snippets": [],
+                    "evidence": [],
+                }
+            )
+        elif result.is_insufficient_evidence and (
+            result.is_ai_inferred
+            or result.is_deficiency
+            or result.defects_identified
+            or result.deficiency
+            or result.updated_status
+            or result.change_type
+        ):
+            updates.update(
+                {
+                    "is_ai_inferred": False,
+                    "is_deficiency": False,
+                    "defects_identified": None,
+                    "deficiency": "",
+                    "updated_status": "",
+                    "change_type": "",
+                }
+            )
+        if (
+            result.conclusion_status in {"effective", "deficient"}
+            or result.is_insufficient_evidence
+        ) and quotes:
+            normalized_quotes = [_normalize_evidence_text(quote) for quote in quotes]
+            joined = "".join(normalized_quotes)
+            kept = [
+                snippet
+                for snippet in result.source_quote_snippets
+                if _normalize_evidence_text(snippet)
+                and (
+                    any(
+                        _normalize_evidence_text(snippet) in quote
+                        for quote in normalized_quotes
+                    )
+                    or _normalize_evidence_text(snippet) in joined
+                )
+            ]
+            if kept != result.source_quote_snippets:
+                updates["source_quote_snippets"] = kept or quotes
+        if updates:
+            analysis.results[index] = result.model_copy(update=updates)
+    return analysis
+
+
+def _resolve_shared_evidence(
+    analysis: RCMRootAnalysis,
     objectives: list[RCMObjective],
     transcript: str,
-    progress_callback: Callable[[int, str], None] | None = None,
-    historical_rcm: str | None = None,
-    warning_callback: Callable[[str], None] | None = None,
-    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None = None,
 ) -> RCMRootAnalysis:
-    if not objectives:
-        _client_settings()
-        raise LLMAnalysisError("No RCM control objectives were provided.")
+    """Keep a referenced recording segment on the objective it fits best.
 
-    transcript_chunks = _split_transcript(transcript)
-    summarizable = _chunks_requiring_summary(transcript_chunks)
-    semantic_summaries: list[InterviewSemanticSummary | None] = [
-        None for _ in transcript_chunks
+    Audit interviews often contain one sentence that several control objectives
+    could claim. The evidence is assigned to the single most relevant objective;
+    the others lose that citation so their conclusions are not double-counted.
+    Ties fall back to the lower objective number, so the outcome is deterministic
+    and never waits for a human decision.
+    """
+    entries = [
+        (result_index, evidence_index, result, evidence)
+        for result_index, result in enumerate(analysis.results)
+        for evidence_index, evidence in enumerate(result.evidence)
     ]
-    if summarizable:
-        if progress_callback:
-            progress_callback(8, "正在逐段整理访谈语义并校验原文证据")
-        _summarize_transcript_chunks(
-            transcript_chunks,
-            summarizable,
-            semantic_summaries,
-            progress_callback,
-        )
+    if not entries:
+        return analysis
+
+    clusters = _evidence_clusters(entries)
+    if not clusters:
+        return analysis
+
+    objective_text = {
+        objective.objective_no: f"{objective.control_objective} {objective.key_procedure}"
+        for objective in objectives
+    }
+    line_index = _transcript_line_index(transcript) if transcript else {}
+    for cluster in clusters:
+        cluster_objectives = {
+            entries[index][2].objective_no for index in cluster
+        }
+        if len(cluster_objectives) < 2:
+            continue
+        scores = {
+            objective_no: _objective_evidence_relevance(
+                objective_text.get(objective_no, ""),
+                _evidence_context(entries, cluster, objective_no, line_index),
+            )
+            for objective_no in cluster_objectives
+        }
+        # Ties fall back to the lower objective number so the assignment stays
+        # deterministic and never needs a human decision.
+        best_objective = min(
+            scores.items(), key=lambda item: (-item[1], item[0])
+        )[0]
+        dropped: set[str] = set()
+        for index in cluster:
+            result = entries[index][2]
+            if result.objective_no == best_objective:
+                entries[index][3].shared_objectives = []
+                continue
+            dropped.add(result.objective_no)
+        if dropped:
+            _drop_evidence(analysis, dropped, cluster, entries, best_objective)
+    return analysis
+
+
+def _evidence_clusters(
+    entries: list[tuple[int, int, RCMRowAnalysis, EvidenceReference]],
+) -> list[list[int]]:
+    """Group transcript segments referenced by more than one objective."""
+    parent = list(range(len(entries)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    for left in range(len(entries)):
+        for right in range(left + 1, len(entries)):
+            if _evidence_references_same_audio(entries[left][3], entries[right][3]):
+                union(left, right)
+
+    grouped: dict[int, list[int]] = {}
+    for index in range(len(entries)):
+        grouped.setdefault(find(index), []).append(index)
+    return [cluster for cluster in grouped.values() if len(cluster) > 1]
+
+
+def _evidence_references_same_audio(
+    left: EvidenceReference,
+    right: EvidenceReference,
+) -> bool:
+    if left.source_id != right.source_id:
+        return False
+    overlaps = left.start < right.end and right.start < left.end
+    same_quote = bool(
+        _normalize_evidence_text(left.quote)
+        and _normalize_evidence_text(left.quote)
+        == _normalize_evidence_text(right.quote)
+    )
+    return overlaps or same_quote
+
+
+def _objective_evidence_relevance(objective_text: str, context_text: str) -> float:
+    objective_tokens = _topic_tokenize(objective_text)
+    if not objective_tokens:
+        return 0.0
+    context_tokens = _topic_tokenize(context_text)
+    if not context_tokens:
+        return 0.0
+    return len(objective_tokens & context_tokens) / len(objective_tokens)
+
+
+def _evidence_context(
+    entries: list[tuple[int, int, RCMRowAnalysis, EvidenceReference]],
+    cluster: list[int],
+    objective_no: str,
+    line_index: dict[str, list[_TranscriptLine]],
+) -> str:
+    parts: list[str] = []
+    for index in cluster:
+        result, evidence = entries[index][2], entries[index][3]
+        if result.objective_no != objective_no:
+            continue
+        parts.append(evidence.quote)
+        lines = line_index.get(evidence.source_id, [])
+        for line in lines:
+            if line.start <= evidence.end + 15 and line.end >= evidence.start - 15:
+                parts.append(line.text)
+        parts.append(result.current_control_activities)
+        parts.append(result.walkthrough_document)
+    return " ".join(part for part in parts if part)
+
+
+def _drop_evidence(
+    analysis: RCMRootAnalysis,
+    dropped_objectives: set[str],
+    cluster: list[int],
+    entries: list[tuple[int, int, RCMRowAnalysis, EvidenceReference]],
+    best_objective: str,
+) -> None:
+    drop_by_result: dict[int, set[int]] = {}
+    for index in cluster:
+        result_index, evidence_index, result, _evidence = entries[index]
+        if result.objective_no in dropped_objectives:
+            drop_by_result.setdefault(result_index, set()).add(evidence_index)
+    cluster_objectives = {entries[index][2].objective_no for index in cluster}
+    for result_index, drop_indices in drop_by_result.items():
+        result = analysis.results[result_index]
+        result.evidence = [
+            evidence
+            for evidence_index, evidence in enumerate(result.evidence)
+            if evidence_index not in drop_indices
+        ]
+        if _has_classified_findings_without_evidence(result):
+            cleared = _clear_unplayable_findings(
+                RCMRootAnalysis(results=[result]),
+                invalid_objectives={result.objective_no},
+                preserve_historical_status=False,
+                warning_prefix="",
+            ).results[0]
+            analysis.results[result_index] = cleared.model_copy(
+                update={
+                    "validation_warning": "",
+                    "evidence_review_warning": (
+                        f"本条结论仅依赖与目标 {best_objective} 共用的录音证据，"
+                        f"该证据已归属关联性更强的目标 {best_objective}，"
+                        "本条已清空结论以避免重复计算；如需保留请补充针对本目标的独立证据。"
+                    ),
+                }
+            )
+            _log_shared_evidence_assignment(
+                result.objective_no, best_objective, cluster_objectives
+            )
+
+
+def _log_shared_evidence_assignment(
+    loser: str,
+    winner: str,
+    cluster_objectives: set[str],
+) -> None:
+    logger.info(
+        "Assigned shared recording evidence to the most relevant objective: "
+        "objective %s keeps it, %s dropped it (candidates: %s).",
+        winner,
+        loser,
+        ", ".join(sorted(cluster_objectives)),
+    )
+
+
+def _category_groups(
+    objectives: list[RCMObjective],
+) -> list[tuple[str, list[RCMObjective]]]:
+    groups: list[tuple[str, list[RCMObjective]]] = []
+    index_by_name: dict[str, int] = {}
+    for objective in objectives:
+        name = objective.category.strip() or "未分类"
+        if name not in index_by_name:
+            index_by_name[name] = len(groups)
+            groups.append((name, []))
+        groups[index_by_name[name]][1].append(objective)
+    return groups
+
+
+def _scaled_progress(
+    progress_callback: Callable[[int, str], None] | None,
+    start: int,
+    end: int,
+    label: str,
+) -> Callable[[int, str], None] | None:
+    if progress_callback is None:
+        return None
+    span = max(1, end - start)
+
+    def report(local_progress: int, message: str) -> None:
+        scaled = start + int(span * max(0, min(100, local_progress)) / 100)
+        progress_callback(scaled, f"{label}｜{message}")
+
+    return report
+
+
+def _analyze_objective_group(
+    objectives: list[RCMObjective],
+    transcript: str,
+    transcript_chunks: list[str],
+    semantic_summaries: list[InterviewSemanticSummary | None],
+    progress_callback: Callable[[int, str], None] | None,
+    historical_rcm: str | None,
+    warning_callback: Callable[[str], None] | None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None,
+) -> list[RCMRowAnalysis]:
+    objectives_per_request = _objectives_per_request()
     objective_batches = [
-        objectives[index : index + OBJECTIVES_PER_ANALYSIS_REQUEST]
-        for index in range(0, len(objectives), OBJECTIVES_PER_ANALYSIS_REQUEST)
+        objectives[index : index + objectives_per_request]
+        for index in range(0, len(objectives), objectives_per_request)
     ]
     routing = _compute_routing(
         objectives, transcript_chunks, semantic_summaries
@@ -2265,8 +3650,146 @@ def analyze_rcm(
 
     if mode == "shadow" and routing is not None and not routing.aborted:
         _log_shadow_routing(objectives, transcript_chunks, routing, validated)
+    return validated.results
 
-    return validated
+
+def analyze_rcm(
+    objectives: list[RCMObjective],
+    transcript: str,
+    progress_callback: Callable[[int, str], None] | None = None,
+    historical_rcm: str | None = None,
+    warning_callback: Callable[[str], None] | None = None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None = None,
+) -> RCMRootAnalysis:
+    if not objectives:
+        _client_settings()
+        raise LLMAnalysisError("No RCM control objectives were provided.")
+
+    transcript_chunks = _split_transcript(transcript)
+    summarizable = _chunks_requiring_summary(transcript_chunks)
+    semantic_summaries: list[InterviewSemanticSummary | None] = [
+        None for _ in transcript_chunks
+    ]
+    if summarizable:
+        if progress_callback:
+            progress_callback(8, "正在逐段整理访谈语义并校验原文证据")
+        _summarize_transcript_chunks(
+            transcript_chunks,
+            summarizable,
+            semantic_summaries,
+            progress_callback,
+        )
+
+    groups = _category_groups(objectives)
+    results_by_objective: dict[str, RCMRowAnalysis] = {}
+    failures: list[tuple[str, list[RCMObjective], Exception]] = []
+    analysis_started = monotonic()
+    logger.info(
+        "RCM category diagnosis started: %d category group(s), %d objective(s), %d transcript chunk(s).",
+        len(groups),
+        len(objectives),
+        len(transcript_chunks),
+    )
+    for index, (category, group_objectives) in enumerate(groups):
+        if len(groups) == 1:
+            group_progress = progress_callback
+        else:
+            start = 20 + int(72 * index / len(groups))
+            end = 20 + int(72 * (index + 1) / len(groups))
+            label = f"正在诊断大类 {index + 1}/{len(groups)}：{category}"
+            if progress_callback:
+                progress_callback(start, f"{label}（{len(group_objectives)} 个控制目标）")
+            group_progress = _scaled_progress(progress_callback, start, end, label)
+        group_started = monotonic()
+        logger.info(
+            "RCM category diagnosis started: %d/%d category=%s objectives=%d",
+            index + 1,
+            len(groups),
+            category,
+            len(group_objectives),
+        )
+        try:
+            group_results = _analyze_objective_group(
+                group_objectives,
+                transcript,
+                transcript_chunks,
+                semantic_summaries,
+                group_progress,
+                historical_rcm,
+                warning_callback,
+                batch_callback,
+            )
+        except LLMConfigurationError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "RCM category diagnosis failed: %d/%d category=%s objectives=%d elapsed=%.1fs error=%s",
+                index + 1,
+                len(groups),
+                category,
+                len(group_objectives),
+                monotonic() - group_started,
+                type(exc).__name__,
+            )
+            failures.append((category, group_objectives, exc))
+            continue
+        logger.info(
+            "RCM category diagnosis finished: %d/%d category=%s objectives=%d results=%d elapsed=%.1fs",
+            index + 1,
+            len(groups),
+            category,
+            len(group_objectives),
+            len(group_results),
+            monotonic() - group_started,
+        )
+        for result in group_results:
+            results_by_objective[result.objective_no] = result
+
+    if failures and not results_by_objective:
+        # Every category failed, so report the real cause instead of a blank result.
+        raise failures[0][2]
+
+    for category, group_objectives, exc in failures:
+        for objective in group_objectives:
+            results_by_objective[objective.objective_no] = RCMRowAnalysis(
+                objective_no=objective.objective_no,
+                control_objective=objective.control_objective,
+                current_control_activities="",
+                control_frequency="",
+                walkthrough_document="",
+                control_gap="",
+                deficiency="",
+                is_deficiency=False,
+                reference="",
+                validation_warning=(
+                    f"大类“{category}”本轮诊断未完成（{exc}）；"
+                    "可直接重新分析，已完成的大类会复用缓存。"
+                ),
+            )
+    if failures and warning_callback:
+        warning_callback(
+            f"{len(failures)} 个大类未完成诊断："
+            + "、".join(category for category, _, _ in failures)
+            + "；其余大类结果已保留，可直接重新分析补齐。"
+        )
+
+    merged = RCMRootAnalysis(
+        results=[
+            results_by_objective[objective.objective_no]
+            for objective in objectives
+            if objective.objective_no in results_by_objective
+        ]
+    )
+    if progress_callback and len(groups) > 1:
+        progress_callback(95, f"已完成全部 {len(groups)} 个大类的诊断，正在合并结果")
+    logger.info(
+        "RCM category diagnosis completed: %d category group(s), %d result(s), elapsed=%.1fs",
+        len(groups),
+        len(merged.results),
+        monotonic() - analysis_started,
+    )
+    return _resolve_shared_evidence(merged, objectives, transcript)
+
 
 
 def _compute_routing(

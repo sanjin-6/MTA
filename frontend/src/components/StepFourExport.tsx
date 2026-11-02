@@ -7,8 +7,13 @@ import {
   Plus,
 } from "lucide-react";
 
-import type { RCMObjective, RCMRootAnalysis } from "../types";
-import { getRcmExportValidationIssues, isRcmDefectAssessmentPending } from "../workflow";
+import type { RCMObjective, RCMRootAnalysis, RCMRowAnalysis } from "../types";
+import {
+  getRcmExportValidationIssues,
+  isRcmDefectAssessmentPending,
+  rcmPendingLabel,
+} from "../workflow";
+import EvidenceOverrideControl from "./EvidenceOverrideControl";
 
 function changeTypeClass(changeType: string | undefined): string {
   if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
@@ -27,6 +32,7 @@ export default function StepFourExport({
   exporting,
   exportNotice,
   onExport,
+  onUpdate,
   onPrevious,
   onNewRound,
 }: {
@@ -36,6 +42,7 @@ export default function StepFourExport({
   exporting: boolean;
   exportNotice: string;
   onExport: () => void;
+  onUpdate: (objectiveNo: string, update: Partial<RCMRowAnalysis>) => void;
   onPrevious: () => void;
   onNewRound: () => void;
 }) {
@@ -67,12 +74,17 @@ export default function StepFourExport({
         </div>
       )}
       {validationIssues.length > 0 && (
-        <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          <strong>暂不能导出：{validationIssues.length} 项结论未通过证据校验</strong>
-          <ul className="mt-1 list-inside list-disc text-xs leading-5">
-            {validationIssues.map((result) => <li key={result.objective_no}>控制目标 {result.objective_no}：{result.validation_warning}</li>)}
+        <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          <strong>以下 {validationIssues.length} 项未通过证据校验：</strong>
+          <ul className="mt-2 space-y-2 text-xs leading-5">
+            {validationIssues.map((result) => (
+              <li key={result.objective_no} className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-white/70 px-2 py-1.5">
+                <span className="min-w-0 flex-1 break-words">控制目标 {result.objective_no}：{result.validation_warning}</span>
+                <EvidenceOverrideControl result={result} onUpdate={onUpdate} />
+              </li>
+            ))}
           </ul>
-          <p className="mt-1 text-xs">请返回“诊断与溯源”确认具体问题；若逐字稿有误，修正后重新诊断。仅改结论文字不会解除警告。</p>
+          <p className="mt-2 text-xs">导出不会因此中断：这些目标会按“事实写入、结论留空”导出，并在工作簿的“待复核清单”页列出；人工核对录音或逐字稿后可标记证据充足放行，放行记录写入“人工复核记录”页。也可回到“诊断与溯源”删除该条结论或重新诊断，其余目标不受影响。</p>
         </div>
       )}
       {exportNotice && (
@@ -123,19 +135,21 @@ export default function StepFourExport({
                   <td className={`border-b border-slate-100 px-3 py-3 font-medium ${
                     result.is_deficiency
                       ? "text-rose-800"
-                      : isRcmDefectAssessmentPending(result)
+                      : result.validation_warning && !result.manual_review_override
                         ? "text-amber-800"
-                        : "text-emerald-800"
+                        : isRcmDefectAssessmentPending(result)
+                          ? "text-amber-800"
+                          : "text-emerald-800"
                   }`}>
                     {result.is_deficiency
                       ? result.deficiency || "识别到缺陷"
-                      : isRcmDefectAssessmentPending(result)
-                        ? result.is_insufficient_evidence
-                          ? "证据不足，状态未判定"
-                          : "频率未提及，未判断缺陷"
-                        : result.conclusion_status === "effective"
-                          ? "判定有效"
-                          : "未识别到明确缺陷"}
+                      : result.validation_warning && !result.manual_review_override
+                        ? "本轮未形成结论"
+                        : isRcmDefectAssessmentPending(result)
+                          ? rcmPendingLabel(result)
+                          : result.conclusion_status === "effective"
+                            ? "判定有效"
+                            : "未识别到明确缺陷"}
                     {result.is_ai_inferred && <span className="ml-1 text-violet-700">（AI 推断）</span>}
                   </td>
                   <td className="border-b border-slate-100 px-3 py-3">

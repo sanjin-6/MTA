@@ -105,6 +105,28 @@ def _analysis() -> RCMRootAnalysis:
     )
 
 
+def test_reads_key_procedure_group_for_each_objective() -> None:
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "RCM"
+    worksheet.append(["Key Procedure", "Control objective No.", "Control objective"])
+    worksheet.append(["01 外包商选择及评估", None, None])
+    worksheet.merge_cells("A2:A4")
+    worksheet.append([None, 1, "外包商需进行准入审查"])
+    worksheet.append([None, 2, "外包商选择须经审批"])
+    worksheet.append(["02 外包商定期表现评估", 3, "定期复核外包商表现"])
+    output = BytesIO()
+    workbook.save(output)
+
+    objectives = read_rcm_objectives(output.getvalue())
+
+    assert [objective.category for objective in objectives] == [
+        "01 外包商选择及评估",
+        "01 外包商选择及评估",
+        "02 外包商定期表现评估",
+    ]
+
+
 def test_reads_objectives_from_detected_headers() -> None:
     objectives = read_rcm_objectives(_workbook_bytes())
 
@@ -297,7 +319,7 @@ def test_manual_review_override_requires_a_reviewer_note() -> None:
         export_workpaper(_provided_template_bytes(), RCMRootAnalysis(results=[result]))
 
 
-def test_export_rejects_classification_without_quoted_recording_evidence() -> None:
+def test_export_writes_facts_and_lists_pending_review_without_quoted_evidence() -> None:
     analysis = RCMRootAnalysis(
         results=[
             RCMRowAnalysis(
@@ -313,8 +335,39 @@ def test_export_rejects_classification_without_quoted_recording_evidence() -> No
         ]
     )
 
-    with pytest.raises(ValueError, match="no quoted recording evidence"):
-        export_workpaper(_workbook_bytes(), analysis)
+    exported = export_workpaper(_workbook_bytes(), analysis)
+    workbook = load_workbook(BytesIO(exported))
+
+    assert "待复核清单" in workbook.sheetnames
+    sheet = workbook["待复核清单"]
+    values = list(sheet.values)
+    assert values[0][0] == "待人工复核的结论（本轮结论字段未写入）"
+    assert values[1][0] == "控制目标编号"
+    assert any(str(row[0]) == "1.1" for row in values[2:])
+    assert any("缺少可回听的录音证据" in str(row[2]) for row in values[2:])
+
+
+def test_pending_review_sheet_records_sanitizer_issues() -> None:
+    analysis = _analysis_for_objective("1", "每月编制银行对账。")
+    exported = export_workpaper(
+        _provided_template_bytes(),
+        analysis,
+        [
+            {
+                "objective_no": "1",
+                "control_objective": "Bank accounts are reconciled and independently reviewed.",
+                "problems": ["原话片段与引文不一致"],
+            }
+        ],
+    )
+    workbook = load_workbook(BytesIO(exported))
+    sheet = workbook["待复核清单"]
+    values = list(sheet.values)
+
+    assert sheet["A3"].value == "1"
+    assert "原话片段与引文不一致" in str(sheet["C3"].value)
+    assert values[1][3] == "访谈批次"
+    assert sheet.max_row == 3
 
 
 def test_follow_up_export_appends_analysis_without_replacing_prior_round() -> None:

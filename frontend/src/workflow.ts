@@ -20,20 +20,11 @@ export function hasRcmClassification(result: RCMRowAnalysis): boolean {
 }
 
 export function getRcmExportValidationIssues(results: RCMRowAnalysis[]): RCMRowAnalysis[] {
-  return results.filter((result) => Boolean(result.validation_warning && hasRcmClassification(result) && !result.manual_review_override));
+  return results.filter((result) => Boolean(result.validation_warning && hasRcmClassification(result) && !isRcmEvidenceOverrideConfirmed(result)));
 }
 
-export function isRcmDefectAssessmentPending(result: RCMRowAnalysis): boolean {
-  if (result.conclusion_status === "effective" || result.conclusion_status === "deficient") {
-    return false;
-  }
-  if (result.is_insufficient_evidence) return true;
-  return Boolean(
-    hasRcmClassification(result) &&
-    !result.is_deficiency &&
-    !(result.control_frequency ?? "").trim() &&
-    !(result.updated_status ?? "").trim(),
-  );
+export function isRcmEvidenceOverrideConfirmed(result: RCMRowAnalysis): boolean {
+  return Boolean(result.manual_review_override && (result.manual_review_note ?? "").trim());
 }
 
 export function summarizeRcm(
@@ -44,23 +35,67 @@ export function summarizeRcm(
   let diagnosed = 0;
   let compliant = 0;
   let risks = 0;
+  let awaiting = 0;
+  let awaitingCompleteFacts = 0;
+  let blocked = 0;
+  let overridden = 0;
+  let notMentioned = 0;
   for (const objective of objectives) {
     const result = byId.get(objective.objective_no);
-    if (!result || !hasRcmClassification(result)) continue;
-    diagnosed += 1;
-    if (result.conclusion_status === "deficient" || result.is_deficiency) risks += 1;
-    else if (
-      result.conclusion_status === "effective" ||
-      !isRcmDefectAssessmentPending(result)
-    ) compliant += 1;
+    if (result && hasRcmClassification(result)) {
+      diagnosed += 1;
+      if (result.validation_warning && !result.manual_review_override) {
+        // 未通过校验的行保留事实供人工复核，但不计入合规/风险/待判断。
+      } else if (result.conclusion_status === "deficient" || result.is_deficiency) risks += 1;
+      else if (isRcmDefectAssessmentPending(result)) {
+        awaiting += 1;
+        if (hasRcmActivityAndFrequency(result)) awaitingCompleteFacts += 1;
+      } else compliant += 1;
+    } else if (!result?.validation_warning) {
+      notMentioned += 1;
+    }
+    if (result?.validation_warning) {
+      if (result.manual_review_override) overridden += 1;
+      else blocked += 1;
+    }
   }
   return {
     total: objectives.length,
     diagnosed,
     compliant,
     risks,
+    awaiting,
+    awaitingCompleteFacts,
     pending: objectives.length - diagnosed,
+    blocked,
+    overridden,
+    notMentioned,
   };
+}
+
+export function isRcmDefectAssessmentPending(result: RCMRowAnalysis): boolean {
+  if (result.conclusion_status === "effective" || result.conclusion_status === "deficient") {
+    return false;
+  }
+  if (result.is_insufficient_evidence) return true;
+  return Boolean(
+    hasRcmClassification(result) &&
+    !result.is_deficiency &&
+    !(result.updated_status ?? "").trim() &&
+    (!(result.control_frequency ?? "").trim() || hasRcmActivityAndFrequency(result)),
+  );
+}
+
+export function hasRcmActivityAndFrequency(result: RCMRowAnalysis): boolean {
+  return Boolean(
+    (result.current_control_activities ?? "").trim() &&
+    (result.control_frequency ?? "").trim(),
+  );
+}
+
+export function rcmPendingLabel(result: RCMRowAnalysis): string {
+  if (hasRcmActivityAndFrequency(result)) return "事实齐全，待定性（需人工判定）";
+  return result.is_insufficient_evidence ? "待判断（仅涉及活动或频率之一）" : "待判断（频率未提及）";
 }
 
 export function filterRcmObjectives(
@@ -144,6 +179,7 @@ export function buildTranscript(
   segments: TranscriptSegment[],
   speakerNames: Record<string, string>,
   includeSourceMetadata = false,
+  speakerRoles: Record<string, "interviewer" | "interviewee"> = {},
 ): string {
   return segments
     .filter((segment) => segment.text.trim().length > 0)
@@ -152,11 +188,15 @@ export function buildTranscript(
         speakerNames[segment.speaker_id]?.trim() ||
         segment.speaker_label ||
         segment.speaker_id;
+      const role = speakerRoles[segment.speaker_id];
+      const speakerWithRole = role
+        ? `${speaker}（${role === "interviewer" ? "访谈人" : "被访谈人"}）`
+        : speaker;
       const sourceName = (segment.source_name ?? "unknown").replace(/[\r\n\];]/g, "_");
       const source = includeSourceMetadata && segment.source_id
         ? `[source_id=${segment.source_id}; file=${sourceName}] `
         : "";
-      return `${source}[${formatTimestamp(segment.start)}-${formatTimestamp(segment.end)}] ${speaker}: ${segment.text.trim()}`;
+      return `${source}[${formatTimestamp(segment.start)}-${formatTimestamp(segment.end)}] ${speakerWithRole}: ${segment.text.trim()}`;
     })
     .join("\n");
 }

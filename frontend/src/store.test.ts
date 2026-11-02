@@ -64,6 +64,19 @@ describe("audit workbench state", () => {
     expect(useAuditStore.getState().speakerNames["Speaker 0"]).toBe("审计师");
   });
 
+  it("stores speaker roles and invalidates analysis when a role changes", () => {
+    const store = useAuditStore.getState();
+    store.setSegments(segments);
+    store.setAnalysis(analysis);
+
+    useAuditStore.getState().setSpeakerRole("Speaker 0", "interviewee");
+
+    expect(useAuditStore.getState().speakerRoles["Speaker 0"]).toBe("interviewee");
+    expect(useAuditStore.getState().analysis).toBeNull();
+    useAuditStore.getState().setSpeakerRole("Speaker 0", null);
+    expect(useAuditStore.getState().speakerRoles["Speaker 0"]).toBeUndefined();
+  });
+
   it("clears speaker identity candidates when replacing or loading audio", () => {
     const store = useAuditStore.getState();
     store.setSpeakerMatches([

@@ -252,7 +252,7 @@ export async function exportWorkpaper(
   file: File,
   analysis: RCMRootAnalysis,
   transcript: string,
-): Promise<void> {
+): Promise<number> {
   const body = new FormData();
   body.append("file", file);
   body.append("analysis", JSON.stringify(analysis));
@@ -282,4 +282,6 @@ export async function exportWorkpaper(
   link.download = "audit_workpaper.xlsx";
   link.click();
   URL.revokeObjectURL(downloadUrl);
+  const pendingCount = Number(response.headers.get("X-Pending-Review-Count") ?? "0");
+  return Number.isFinite(pendingCount) ? pendingCount : 0;
 }
