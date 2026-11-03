@@ -85,6 +85,7 @@ ffmpeg -version
 | `LLM_CONNECTION_RETRY_ATTEMPTS` | 可选 | 连接失败重试次数，默认 `2` |
 | `LLM_STREAM_RETRY_ATTEMPTS` | 可选 | 流式响应重试次数，默认 `2` |
 | `RCM_ANALYSIS_CONCURRENCY` | 可选 | RCM 分析并发数，默认 `4` |
+| `RCM_SEMANTIC_SUMMARY_CONCURRENCY` | 可选 | 访谈语义整理（诊断前独立阶段）并发数，默认 `6` |
 | `RCM_OBJECTIVES_PER_REQUEST` | 可选 | 单次分析请求携带的控制目标数，默认 `4` |
 | `RCM_TOPIC_ROUTING` | 可选 | 主题路由开关，默认 `off`；`on` 时按关键词把目标只送到相关逐字稿块（减少请求、提速），`shadow` 仅记录判定不改结果 |
 | `ASR_CONCURRENCY` | 可选 | 转录并发数，默认 `3` |

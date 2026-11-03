@@ -2527,6 +2527,25 @@ def test_analysis_concurrency_reads_env_and_falls_back(
     assert llm_analyzer._analysis_concurrency() == llm_analyzer.RCM_ANALYSIS_CONCURRENCY
 
 
+def test_summary_concurrency_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RCM_SEMANTIC_SUMMARY_CONCURRENCY", raising=False)
+    assert (
+        llm_analyzer._summary_concurrency()
+        == llm_analyzer.RCM_SEMANTIC_SUMMARY_CONCURRENCY
+    )
+
+    monkeypatch.setenv("RCM_SEMANTIC_SUMMARY_CONCURRENCY", "9")
+    assert llm_analyzer._summary_concurrency() == 9
+
+    monkeypatch.setenv("RCM_SEMANTIC_SUMMARY_CONCURRENCY", "0")
+    assert (
+        llm_analyzer._summary_concurrency()
+        == llm_analyzer.RCM_SEMANTIC_SUMMARY_CONCURRENCY
+    )
+
+
 def test_qwen_rejects_invalid_json_analysis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

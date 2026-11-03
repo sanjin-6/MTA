@@ -58,6 +58,7 @@ TRANSCRIPT_CHUNK_MAX_CHARS = 12000
 TRANSCRIPT_CHUNK_OVERLAP_LINES = 2
 OBJECTIVES_PER_ANALYSIS_REQUEST = 4
 RCM_ANALYSIS_CONCURRENCY = 4
+RCM_SEMANTIC_SUMMARY_CONCURRENCY = 6
 RCM_ANALYSIS_CACHE_SIZE = 2048
 EVIDENCE_FUZZY_MATCH_RATIO = 0.9
 EVIDENCE_PARAPHRASE_MATCH_RATIO = 0.8
@@ -101,6 +102,12 @@ def _analysis_concurrency() -> int:
     return _env_int("RCM_ANALYSIS_CONCURRENCY", RCM_ANALYSIS_CONCURRENCY)
 
 
+def _summary_concurrency() -> int:
+    return _env_int(
+        "RCM_SEMANTIC_SUMMARY_CONCURRENCY", RCM_SEMANTIC_SUMMARY_CONCURRENCY
+    )
+
+
 def _objectives_per_request() -> int:
     return _env_int(
         "RCM_OBJECTIVES_PER_REQUEST", OBJECTIVES_PER_ANALYSIS_REQUEST
@@ -133,6 +140,7 @@ def _topic_routing_mode() -> str:
 
 
 _LLM_REQUEST_SEMAPHORE = threading.BoundedSemaphore(_analysis_concurrency())
+_SUMMARY_REQUEST_SEMAPHORE = threading.BoundedSemaphore(_summary_concurrency())
 
 _ANALYSIS_CACHE: OrderedDict[str, RCMRowAnalysis] = OrderedDict()
 _ANALYSIS_CACHE_LOCK = threading.Lock()
@@ -1900,7 +1908,7 @@ def _summarize_transcript_chunk(
     ]
 
     def request_summary() -> InterviewSemanticSummary:
-        with _LLM_REQUEST_SEMAPHORE:
+        with _SUMMARY_REQUEST_SEMAPHORE:
             response = client.chat.completions.create(
                 model=model,
                 messages=messages,
@@ -2004,7 +2012,7 @@ def _summarize_transcript_chunks(
             ) from exc
 
     with ThreadPoolExecutor(
-        max_workers=min(_analysis_concurrency(), len(summarizable))
+        max_workers=min(_summary_concurrency(), len(summarizable))
     ) as executor:
         futures = [executor.submit(summarize, index) for index in summarizable]
         for future in as_completed(futures):
