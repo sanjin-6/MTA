@@ -289,6 +289,8 @@ def _request_with_retries(
         min(stream_attempts, 1) if deadline_attempts is None else deadline_attempts
     )
     max_attempts = max(connection_attempts, stream_attempts) + 1
+    malformed_retry_budget = 1
+    malformed_retries_used = 0
     for attempt in range(max_attempts):
         try:
             return request()
@@ -354,6 +356,19 @@ def _request_with_retries(
                 request_id or "unknown",
             )
             time.sleep(delay)
+        except (json.JSONDecodeError, ValidationError) as exc:
+            # The model occasionally returns content that parses as JSON but does
+            # not match the analysis schema. Without a retry the whole batch fails
+            # and its objectives come back blank, forcing a full re-analysis later.
+            # Re-ask once; if it is still malformed, surface the original error.
+            if malformed_retries_used >= malformed_retry_budget:
+                raise
+            malformed_retries_used += 1
+            logger.warning(
+                "%s returned malformed structured output (%s); retrying once.",
+                provider,
+                type(exc).__name__,
+            )
     raise AssertionError("The model request retry loop exited without a result.")
 
 

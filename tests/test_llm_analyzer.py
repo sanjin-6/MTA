@@ -2556,6 +2556,43 @@ def test_qwen_rejects_invalid_json_analysis(
         analyze_rcm(objectives, "访谈逐字稿")
 
 
+def test_qwen_retries_once_when_analysis_json_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUDIT_LLM_PROVIDER", "qwen")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key")
+    valid = RCMRootAnalysis(results=[_result("1")]).model_dump_json()
+    calls = {"count": 0}
+
+    def create(**kwargs: object) -> object:
+        calls["count"] += 1
+        return _FakeCompletionStream('{"bad":true}' if calls["count"] == 1 else valid)
+
+    monkeypatch.setattr(
+        llm_analyzer,
+        "OpenAI",
+        lambda **kwargs: SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create)
+            )
+        ),
+    )
+    objectives = [
+        RCMObjective(
+            objective_no="1",
+            control_objective="1",
+            key_procedure="",
+            worksheet_row=2,
+        )
+    ]
+
+    analysis = analyze_rcm(objectives, "访谈逐字稿")
+
+    # The first malformed response is retried rather than failing the whole batch.
+    assert calls["count"] == 2
+    assert [result.objective_no for result in analysis.results] == ["1"]
+
+
 @pytest.mark.parametrize(
     ("status_code", "expected_message"),
     [
