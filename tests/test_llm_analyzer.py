@@ -3759,7 +3759,7 @@ def test_each_transcript_chunk_is_summarized_once_and_reused_across_batches(
     assert forwarded_summaries == [summary, summary]
 
 
-def test_export_sanitizer_strips_conclusion_without_matching_snippets() -> None:
+def test_export_sanitizer_reports_problems_without_stripping_conclusion() -> None:
     transcript = (
         "[source_id=recording-1; file=interview.wav] "
         "[00:00:01-00:00:05] 张三（被访谈人）: 每周抽检一次，检查表留档。"
@@ -3793,17 +3793,18 @@ def test_export_sanitizer_strips_conclusion_without_matching_snippets() -> None:
         RCMRootAnalysis(results=[row]), transcript
     )
 
-    sanitized = analysis.results[0]
-    assert sanitized.conclusion_status is None
-    assert sanitized.is_deficiency is False
-    assert sanitized.deficiency == ""
-    assert sanitized.control_gap == ""
-    assert sanitized.updated_status == ""
-    assert sanitized.change_type == ""
-    assert sanitized.current_control_activities == "每周抽检并留档"
-    assert sanitized.control_frequency == "每周"
-    assert sanitized.evidence
-    assert "导出校验未通过" in sanitized.validation_warning
+    # Export no longer re-strips conclusions; the row data is preserved as-is.
+    exported = analysis.results[0]
+    assert exported.conclusion_status == "deficient"
+    assert exported.is_deficiency is True
+    assert exported.deficiency == "检查表未留档"
+    assert exported.control_gap == "未留档"
+    assert exported.updated_status == "缺陷"
+    assert exported.current_control_activities == "每周抽检并留档"
+    assert exported.control_frequency == "每周"
+    assert exported.evidence
+    assert "导出校验未通过" not in exported.validation_warning
+    # The problem is still surfaced for the pending-review sheet.
     assert pending[0]["objective_no"] == "1"
     assert "原话片段与引文不一致" in pending[0]["problems"]
 

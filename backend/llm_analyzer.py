@@ -705,39 +705,16 @@ def _export_issue_label(message: str) -> str:
     return message
 
 
-def _strip_conclusion_for_export(
-    result: RCMRowAnalysis,
-    labels: list[str],
-) -> RCMRowAnalysis:
-    """Keep the extracted facts, drop the conclusion, and mark the row."""
-
-    return result.model_copy(
-        update={
-            "conclusion_status": None,
-            "is_deficiency": False,
-            "defects_identified": None,
-            "deficiency": "",
-            "updated_status": "",
-            "change_type": "",
-            "control_gap": "",
-            "is_ai_inferred": False,
-            "is_insufficient_evidence": True,
-            "validation_warning": (
-                "导出校验未通过：" + "；".join(labels) + "；已按事实导出，结论待人工复核。"
-            ),
-        }
-    )
-
-
 def sanitize_analysis_for_export(
     analysis: RCMRootAnalysis,
     transcript: str,
 ) -> tuple[RCMRootAnalysis, list[dict[str, object]]]:
-    """Re-validate rows for export without refusing the whole workbook.
+    """Report export-time review issues without altering the analysis.
 
-    Rows that fail verification keep the extracted facts and recording
-    evidence but lose their conclusion fields; they are reported back so the
-    workbook can list them on a "pending manual review" sheet.
+    The analysis is already validated when it is produced, so export no longer
+    re-runs the strict check just to strip conclusions. This only collects any
+    remaining problems so the workbook can still list the affected rows on the
+    "pending manual review" sheet.
     """
 
     overrides = {
@@ -747,7 +724,9 @@ def sanitize_analysis_for_export(
     }
     working = RCMRootAnalysis(
         results=[
-            result for result in analysis.results if not result.manual_review_override
+            result.model_copy(deep=True)
+            for result in analysis.results
+            if result.objective_no not in overrides
         ]
     )
     objectives = [
@@ -760,10 +739,9 @@ def sanitize_analysis_for_export(
         for index, result in enumerate(working.results, start=1)
     ]
     problems: dict[str, list[str]] = {}
-    for _ in range(3):
+    if working.results:
         try:
-            working = _validate_analysis(working, objectives, transcript)
-            break
+            _validate_analysis(working, objectives, transcript)
         except _EvidenceValidationError as exc:
             if not exc.problems:
                 raise
@@ -773,17 +751,6 @@ def sanitize_analysis_for_export(
                     label = _export_issue_label(message)
                     if label not in bucket:
                         bucket.append(label)
-            working = RCMRootAnalysis(
-                results=[
-                    _strip_conclusion_for_export(
-                        result,
-                        problems.get(result.objective_no, []),
-                    )
-                    if result.objective_no in exc.problems
-                    else result
-                    for result in working.results
-                ]
-            )
 
     by_id = {result.objective_no: result for result in working.results}
     pending = [
@@ -795,17 +762,7 @@ def sanitize_analysis_for_export(
         for objective_no, labels in problems.items()
         if objective_no in by_id
     ]
-    return (
-        RCMRootAnalysis(
-            results=[
-                original if original.manual_review_override else by_id.get(
-                    original.objective_no, original
-                )
-                for original in analysis.results
-            ]
-        ),
-        pending,
-    )
+    return analysis, pending
 
 
 try:  # Optional dependency: lets traditional/simplified quotes still match.

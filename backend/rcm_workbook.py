@@ -319,12 +319,11 @@ def export_workpaper(
         worksheet = workbook[layout.sheet_name]
     for objective_no, result in result_by_identifier.items():
         row_number = row_by_identifier[objective_no]
-        is_flagged = objective_no in flagged
         values = (
             (layout.activity_column, result.current_control_activities),
             (layout.frequency_column, result.control_frequency),
-            (layout.gap_column, "" if is_flagged else result.control_gap),
-            (layout.deficiency_column, "" if is_flagged else result.deficiency),
+            (layout.gap_column, result.control_gap),
+            (layout.deficiency_column, result.deficiency),
             (layout.reference_column, _reference_with_sources(result)),
         )
         for column, value in values:
@@ -335,7 +334,7 @@ def export_workpaper(
             )
         deficiency_cell = worksheet.cell(row_number, layout.deficiency_column)
 
-        if result.is_deficiency and not is_flagged and deficiency_cell is not None:
+        if result.is_deficiency and deficiency_cell is not None:
             deficiency_cell.fill = PatternFill(fill_type="solid", fgColor="FADBD8")
             font = copy(deficiency_cell.font)
             font.bold = True
