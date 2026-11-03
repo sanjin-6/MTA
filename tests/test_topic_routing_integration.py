@@ -86,3 +86,28 @@ def test_routing_failure_falls_back_to_full_scan(monkeypatch: pytest.MonkeyPatch
     )
 
     assert result is None
+
+
+def test_routing_engages_for_a_small_category_group() -> None:
+    # 真实工作簿常按大类拆开分析，每个大类只有 3-4 个目标。
+    # 路由必须对这种小分组依然生效，否则每个大类都会退化成全量扫描。
+    objectives = [
+        _objective("7", "合同签订前应经法务审批"),
+        _objective("8", "合同归口管理"),
+        _objective("9", "合同用印审批"),
+    ]
+    chunks = [
+        _chunk("s0", "合同签订前由法务审批用印"),
+        _chunk("s1", "我们开会讨论了下周安排"),
+        _chunk("s2", "采购订单需要授权审批"),
+        _chunk("s3", "今天天气不错"),
+        _chunk("s4", "谢谢大家"),
+    ]
+
+    result = route_objectives(objectives, chunks, min_keep_chunks=1)
+
+    assert result.aborted is False
+    # 合同类目标应被收窄到包含合同/审批内容的块，而不是全部 5 个块。
+    for objective in objectives:
+        assert len(result.routes[objective.objective_no].included_chunk_indices) < len(chunks)
+

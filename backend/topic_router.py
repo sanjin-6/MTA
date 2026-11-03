@@ -28,7 +28,12 @@ INCLUDE_SCORE = 0.15
 STRONG_SCORE = 0.50
 MIN_KEEP_CHUNKS = 2
 MIN_CHUNKS_FOR_ROUTING = 4
-MIN_OBJECTIVES_FOR_ROUTING = 5
+# Routing is evaluated per category group at analysis time, and real RCM
+# workbooks frequently have only 3-4 objectives per category. A threshold above
+# that would silently abort routing for every category and fall back to a full
+# scan. Keep it low so per-category routing actually engages; the router still
+# fails open (over-includes and never drops the strongest chunks).
+MIN_OBJECTIVES_FOR_ROUTING = 2
 
 # Kept local instead of importing backend.llm_analyzer so that llm_analyzer can
 # import this module without a circular dependency.

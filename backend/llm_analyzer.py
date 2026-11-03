@@ -3606,6 +3606,11 @@ def _analyze_objective_group(
             len(transcript_chunks) * len(objective_batches),
         )
     else:
+        if mode != "off" and routing is not None and routing.aborted:
+            logger.info(
+                "RCM topic routing skipped (%s); using full scan for this group.",
+                routing.reason,
+            )
         requests = _build_full_requests(transcript_chunks, objective_batches)
 
     partial_rows: dict[str, list[RCMRowAnalysis]] = {
