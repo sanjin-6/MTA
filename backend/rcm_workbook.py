@@ -323,7 +323,6 @@ def export_workpaper(
         values = (
             (layout.activity_column, result.current_control_activities),
             (layout.frequency_column, result.control_frequency),
-            (layout.walkthrough_column, result.walkthrough_document),
             (layout.gap_column, "" if is_flagged else result.control_gap),
             (layout.deficiency_column, "" if is_flagged else result.deficiency),
             (layout.reference_column, _reference_with_sources(result)),

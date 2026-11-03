@@ -160,7 +160,7 @@ Set-Location ..
 - `POST /transcript/correct` 可选地校对逐字稿文本。接口拒绝模型更改片段数量、说话人或时间戳。
 - RCM 解析读取 `Control objective No.`（若无则从目标文字提取编号）、`Control objective` 和 `Key Procedure`；编号支持 `1.1`、`RC-007-1`、`A.1.2`、`10.2.1`、`CO-1` 及中文序号（如 `三`）等形式，无法识别编号时才回退使用整段文字。诊断状态为 `effective`、`deficient` 或空值，并分别标记 AI 自主推断与证据不足。模型可依据与目标相关的录音事实及 RCM 明确要求进行有证据支撑的逻辑推断，但不得仅凭目标本身、沉默、外部标准或未提及内容推断；信息不足时留空状态并保留原话，完全未提及时不产生归类。所有状态结论和证据不足项均须回溯到原始逐字稿，后端校验引用及其时间范围。
 - 每个 RCM 控制目标编号必须唯一。上传工作簿如有重复编号，解析错误会列出工作表名称和冲突行号；请修正编号后重新上传，系统不会自动合并或跳过重复目标，以免分析和导出映射到错误行。
-- 对含有对应表头的工作簿，导出按列名分别回填 `Current Control Activities`、`Frequency of control activities`、`Walkthrough document`、控制差距、`Deficiency` 和 `Reference`；旧模板仍兼容 H-K 合并/分列布局。缺陷单元格会添加淡红色标记。
+- 对含有对应表头的工作簿，导出按列名分别回填 `Current Control Activities`、`Frequency of control activities`、控制差距、`Deficiency` 和 `Reference`；旧模板仍兼容 H-K 合并/分列布局。缺陷单元格会添加淡红色标记。`Walkthrough document` 列不写入 AI 结果，保留模板原值/留空，由审计员手工填写（导出预览中也标注为“手工填写”）。
 - RCM 目标重复或分析结果引用未知目标时不会导出；允许只导出保留的分析结论，未包含的目标行及其已有工作簿内容保持不变。
 
 ## 测试与构建

@@ -130,7 +130,7 @@ export default function StepFourExport({
                   </td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.current_control_activities || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_frequency || "—"}</td>
-                  <td className="border-b border-slate-100 px-3 py-3">{result.walkthrough_document || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3 text-slate-400" title="Walkthrough document 由审计员手工填写，不写入 AI 结果">手工填写</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_gap || "—"}</td>
                   <td className={`border-b border-slate-100 px-3 py-3 font-medium ${
                     result.is_deficiency

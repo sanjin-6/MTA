@@ -205,7 +205,8 @@ def test_exports_to_matching_columns_in_provided_template() -> None:
     )
     assert worksheet["E2"].value == "财务人员每月编制银行对账，经理复核。"
     assert worksheet["F2"].value == "每月"
-    assert worksheet["G2"].value == "受访者说明每月完成对账并由经理复核。"
+    # Walkthrough document 由审计员手工填写，系统不写入 AI 内容。
+    assert worksheet["G2"].value is None
     assert worksheet["H2"].value == "无"
     assert worksheet["I2"].value == "无"
     assert worksheet["J2"].value.startswith("00:01:10-00:01:25\n")
@@ -220,7 +221,8 @@ def test_export_preserves_template_and_highlights_deficiency() -> None:
 
     assert worksheet["K2"].value == "每月编制银行对账。"
     assert worksheet["L2"].value == "每月"
-    assert worksheet["M2"].value == "财务人员每月编制银行对账。"
+    # M 列 = Walkthrough document，由审计员手工填写，系统不写入 AI 内容。
+    assert worksheet["M2"].value is None
     assert worksheet["N2"].value == "未提及复核证据。"
     assert worksheet["O2"].value == "复核控制未获访谈证据支持。"
     assert worksheet["P2"].value.startswith("00:01:10-00:01:25\n")
@@ -375,9 +377,12 @@ def test_follow_up_export_appends_analysis_without_replacing_prior_round() -> No
     second_export = export_workpaper(first_export, _analysis_for_objective("1", "第二轮访谈"))
     worksheet = load_workbook(BytesIO(second_export))["Sheet"]
 
-    assert "第一轮访谈" in worksheet["G2"].value
-    assert "第二轮访谈" in worksheet["G2"].value
-    assert "【访谈批次 2】" in worksheet["G2"].value
+    # Walkthrough document 列由审计员手工填写，系统不写入也不追加 AI 内容。
+    assert worksheet["G2"].value is None
+    # 其他列仍按批次追加。
+    assert "第一轮访谈" in worksheet["E2"].value
+    assert "第二轮访谈" in worksheet["E2"].value
+    assert "【访谈批次 2】" in worksheet["E2"].value
 
 
 def test_export_includes_evidence_recording_and_time_range_in_reference() -> None:

@@ -1226,7 +1226,7 @@ def _analysis_fingerprint(
         objective.control_objective,
         objective.key_procedure,
         historical_rcm or "",
-        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v9",
+        "evidence-validated-frequency-defect-semantic-summary-diagnosis-v11",
     )
     return hashlib.md5(
         "\0".join(components).encode("utf-8"),
@@ -1524,7 +1524,16 @@ _DIAGNOSIS_AND_INFERENCE_RULES = (
     "③effective/deficient 结论必须同时填写控制活动与控制频率，且 deficient 时 defects_identified、"
     "control_gap、is_deficiency 同时填写且互相一致；"
     "④is_insufficient_evidence=true 时 conclusion_status 为 null，且不填写缺陷相关字段；"
-    "⑤完全未涉及的目标所有归类字段、evidence 与 source_quote_snippets 均为空。"
+    "⑤完全未涉及的目标所有归类字段、evidence 与 source_quote_snippets 均为空；"
+    "⑥主体一致：证据必须讲的是该控制目标要求的主体与方向。"
+    "8. 主体与方向必须一致（常见误判）：每条结论都要能回答「谁、对谁、做什么」，三要素都要有原文依据。"
+    "控制目标点名了某个对象（如外包商/供应商、客户、监管机构）时，引文里必须能看出是同一对象、同一方向。"
+    "典型反例：「外包商选用程序公正」要求的是公司对外包商的选择与反馈，"
+    "而「市场监督管理局抽检后把问题反馈给公司」是监管机构对公司的反馈，"
+    "主体与方向都不同，不能作为「评估结果及时反馈给外包商」的证据。"
+    "遇到相近目标（如目标12评估外包商、目标13反馈外包商）时，先确认引文中的对象是谁，"
+    "不得因为话题相邻、措辞相近就把证据借给另一个目标；主体不符时按未提及处理，"
+    "把证据留给真正对应的目标。"
 )
 
 _ANALYSIS_SYSTEM_INSTRUCTION = (
