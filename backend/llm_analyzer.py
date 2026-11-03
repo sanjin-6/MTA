@@ -3647,6 +3647,121 @@ def _analyze_objective_group(
     return validated.results
 
 
+def _global_pool_enabled() -> bool:
+    raw = os.getenv("RCM_GLOBAL_POOL", "").strip().lower()
+    return raw in {"1", "true", "on", "yes"}
+
+
+def _run_category_groups(
+    groups: list[tuple[str, list[RCMObjective]]],
+    transcript: str,
+    transcript_chunks: list[str],
+    semantic_summaries: list[InterviewSemanticSummary | None],
+    progress_callback: Callable[[int, str], None] | None,
+    historical_rcm: str | None,
+    warning_callback: Callable[[str], None] | None,
+    batch_callback: Callable[[list[RCMRowAnalysis]], None] | None,
+) -> tuple[dict[str, RCMRowAnalysis], list[tuple[str, list[RCMObjective], Exception]]]:
+    """Diagnose each category group, sequentially or (optionally) in parallel.
+
+    Parallel mode shares the single global request semaphore, so it never
+    exceeds RCM_ANALYSIS_CONCURRENCY concurrent model calls; it only removes the
+    idle gaps that the sequential tail of each group leaves behind.
+    """
+
+    total = len(groups)
+
+    def diagnose(
+        index: int,
+        category: str,
+        group_objectives: list[RCMObjective],
+    ) -> tuple[list[RCMRowAnalysis] | None, Exception | None]:
+        if total == 1:
+            group_progress = progress_callback
+        else:
+            start = 20 + int(72 * index / total)
+            end = 20 + int(72 * (index + 1) / total)
+            label = f"正在诊断大类 {index + 1}/{total}：{category}"
+            if progress_callback:
+                progress_callback(start, f"{label}（{len(group_objectives)} 个控制目标）")
+            group_progress = _scaled_progress(progress_callback, start, end, label)
+        group_started = monotonic()
+        logger.info(
+            "RCM category diagnosis started: %d/%d category=%s objectives=%d",
+            index + 1,
+            total,
+            category,
+            len(group_objectives),
+        )
+        try:
+            group_results = _analyze_objective_group(
+                group_objectives,
+                transcript,
+                transcript_chunks,
+                semantic_summaries,
+                group_progress,
+                historical_rcm,
+                warning_callback,
+                batch_callback,
+            )
+        except LLMConfigurationError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "RCM category diagnosis failed: %d/%d category=%s objectives=%d elapsed=%.1fs error=%s",
+                index + 1,
+                total,
+                category,
+                len(group_objectives),
+                monotonic() - group_started,
+                type(exc).__name__,
+            )
+            return None, exc
+        logger.info(
+            "RCM category diagnosis finished: %d/%d category=%s objectives=%d results=%d elapsed=%.1fs",
+            index + 1,
+            total,
+            category,
+            len(group_objectives),
+            len(group_results),
+            monotonic() - group_started,
+        )
+        return group_results, None
+
+    results_by_objective: dict[str, RCMRowAnalysis] = {}
+    failures: list[tuple[str, list[RCMObjective], Exception]] = []
+
+    if _global_pool_enabled() and total > 1:
+        merge_lock = threading.Lock()
+        with ThreadPoolExecutor(max_workers=total) as executor:
+            future_map = {
+                executor.submit(diagnose, index, category, group_objectives): (
+                    category,
+                    group_objectives,
+                )
+                for index, (category, group_objectives) in enumerate(groups)
+            }
+            for future in as_completed(future_map):
+                category, group_objectives = future_map[future]
+                group_results, exc = future.result()
+                with merge_lock:
+                    if exc is not None:
+                        failures.append((category, group_objectives, exc))
+                    else:
+                        for result in group_results or []:
+                            results_by_objective[result.objective_no] = result
+    else:
+        for index, (category, group_objectives) in enumerate(groups):
+            group_results, exc = diagnose(index, category, group_objectives)
+            if exc is not None:
+                failures.append((category, group_objectives, exc))
+            else:
+                for result in group_results or []:
+                    results_by_objective[result.objective_no] = result
+
+    return results_by_objective, failures
+
+
 def analyze_rcm(
     objectives: list[RCMObjective],
     transcript: str,
@@ -3675,8 +3790,6 @@ def analyze_rcm(
         )
 
     groups = _category_groups(objectives)
-    results_by_objective: dict[str, RCMRowAnalysis] = {}
-    failures: list[tuple[str, list[RCMObjective], Exception]] = []
     analysis_started = monotonic()
     logger.info(
         "RCM category diagnosis started: %d category group(s), %d objective(s), %d transcript chunk(s).",
@@ -3684,60 +3797,16 @@ def analyze_rcm(
         len(objectives),
         len(transcript_chunks),
     )
-    for index, (category, group_objectives) in enumerate(groups):
-        if len(groups) == 1:
-            group_progress = progress_callback
-        else:
-            start = 20 + int(72 * index / len(groups))
-            end = 20 + int(72 * (index + 1) / len(groups))
-            label = f"正在诊断大类 {index + 1}/{len(groups)}：{category}"
-            if progress_callback:
-                progress_callback(start, f"{label}（{len(group_objectives)} 个控制目标）")
-            group_progress = _scaled_progress(progress_callback, start, end, label)
-        group_started = monotonic()
-        logger.info(
-            "RCM category diagnosis started: %d/%d category=%s objectives=%d",
-            index + 1,
-            len(groups),
-            category,
-            len(group_objectives),
-        )
-        try:
-            group_results = _analyze_objective_group(
-                group_objectives,
-                transcript,
-                transcript_chunks,
-                semantic_summaries,
-                group_progress,
-                historical_rcm,
-                warning_callback,
-                batch_callback,
-            )
-        except LLMConfigurationError:
-            raise
-        except Exception as exc:
-            logger.error(
-                "RCM category diagnosis failed: %d/%d category=%s objectives=%d elapsed=%.1fs error=%s",
-                index + 1,
-                len(groups),
-                category,
-                len(group_objectives),
-                monotonic() - group_started,
-                type(exc).__name__,
-            )
-            failures.append((category, group_objectives, exc))
-            continue
-        logger.info(
-            "RCM category diagnosis finished: %d/%d category=%s objectives=%d results=%d elapsed=%.1fs",
-            index + 1,
-            len(groups),
-            category,
-            len(group_objectives),
-            len(group_results),
-            monotonic() - group_started,
-        )
-        for result in group_results:
-            results_by_objective[result.objective_no] = result
+    results_by_objective, failures = _run_category_groups(
+        groups,
+        transcript,
+        transcript_chunks,
+        semantic_summaries,
+        progress_callback,
+        historical_rcm,
+        warning_callback,
+        batch_callback,
+    )
 
     if failures and not results_by_objective:
         # Every category failed, so report the real cause instead of a blank result.
