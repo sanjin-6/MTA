@@ -4,7 +4,11 @@ from io import BytesIO
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from backend.rcm_workbook import export_workpaper, read_rcm_objectives
+from backend.rcm_workbook import (
+    _reference_with_sources,
+    export_workpaper,
+    read_rcm_objectives,
+)
 from backend.schemas import EvidenceReference, RCMRootAnalysis, RCMRowAnalysis
 
 
@@ -203,14 +207,13 @@ def test_exports_to_matching_columns_in_provided_template() -> None:
     assert worksheet["D2"].value == (
         "Bank accounts are reconciled and independently reviewed."
     )
-    assert worksheet["E2"].value == "财务人员每月编制银行对账，经理复核。"
+    assert worksheet["E2"].value == "1. 财务人员每月编制银行对账，经理复核。"
     assert worksheet["F2"].value == "每月"
     # Walkthrough document 由审计员手工填写，系统不写入 AI 内容。
     assert worksheet["G2"].value is None
     assert worksheet["H2"].value == "无"
     assert worksheet["I2"].value == "无"
-    assert worksheet["J2"].value.startswith("00:01:10-00:01:25\n")
-    assert "interview.wav [recording-1] 70s–85s" in worksheet["J2"].value
+    assert worksheet["J2"].value == "interview.wav：00:00:55–00:01:40"
 
 
 def test_export_preserves_template_and_highlights_deficiency() -> None:
@@ -219,14 +222,13 @@ def test_export_preserves_template_and_highlights_deficiency() -> None:
     workbook = load_workbook(BytesIO(exported))
     worksheet = workbook["RCM"]
 
-    assert worksheet["K2"].value == "每月编制银行对账。"
+    assert worksheet["K2"].value == "1. 每月编制银行对账。"
     assert worksheet["L2"].value == "每月"
     # M 列 = Walkthrough document，由审计员手工填写，系统不写入 AI 内容。
     assert worksheet["M2"].value is None
     assert worksheet["N2"].value == "未提及复核证据。"
     assert worksheet["O2"].value == "复核控制未获访谈证据支持。"
-    assert worksheet["P2"].value.startswith("00:01:10-00:01:25\n")
-    assert "interview.wav [recording-1] 70s–85s" in worksheet["P2"].value
+    assert worksheet["P2"].value == "interview.wav：00:00:55–00:01:40"
     assert worksheet["O2"].fill.fgColor.rgb == "00FADBD8"
     assert worksheet["O2"].font.bold is True
     assert worksheet["O2"].font.italic == worksheet["B2"].font.italic
@@ -321,7 +323,49 @@ def test_manual_review_override_requires_a_reviewer_note() -> None:
         export_workpaper(_provided_template_bytes(), RCMRootAnalysis(results=[result]))
 
 
-def test_export_writes_facts_and_lists_pending_review_without_quoted_evidence() -> None:
+def test_export_writes_source_quote_snippets_column() -> None:
+    analysis = _analysis_for_objective("1", "每月编制银行对账。")
+    analysis.results[0].source_quote_snippets = [
+        "每月编制银行对账。",
+        "每月编制银行对账。",
+        "重复应去重",
+    ]
+
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    sheet = load_workbook(BytesIO(exported))["Sheet"]
+    column = _review_column(sheet, "Source Quote Snippets")
+
+    assert sheet.cell(2, column).value == (
+        "1. 「每月编制银行对账。」\n"
+        "2. 「重复应去重」"
+    )
+
+
+def test_export_numbers_control_activities_lines() -> None:
+    analysis = _analysis_for_objective("1", "第一项控制\n第二项控制\n第一项控制")
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    sheet = load_workbook(BytesIO(exported))["Sheet"]
+    column = _review_column(sheet, "Current Control Activities")
+    assert sheet.cell(2, column).value == "1. 第一项控制\n2. 第二项控制"
+
+
+def test_export_numbers_single_control_activity_line() -> None:
+    analysis = _analysis_for_objective("1", "只有一项控制")
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    sheet = load_workbook(BytesIO(exported))["Sheet"]
+    column = _review_column(sheet, "Current Control Activities")
+    assert sheet.cell(2, column).value == "1. 只有一项控制"
+
+
+def _review_column(worksheet, header: str) -> int:
+    for header_row in range(1, min(worksheet.max_row, 50) + 1):
+        for column in range(1, worksheet.max_column + 1):
+            if str(worksheet.cell(header_row, column).value or "").strip() == header:
+                return column
+    raise AssertionError(f"header {header!r} not found")
+
+
+def test_export_writes_review_status_inline_without_quoted_evidence() -> None:
     analysis = RCMRootAnalysis(
         results=[
             RCMRowAnalysis(
@@ -340,16 +384,15 @@ def test_export_writes_facts_and_lists_pending_review_without_quoted_evidence() 
     exported = export_workpaper(_workbook_bytes(), analysis)
     workbook = load_workbook(BytesIO(exported))
 
-    assert "待复核清单" in workbook.sheetnames
-    sheet = workbook["待复核清单"]
-    values = list(sheet.values)
-    assert values[0][0] == "待人工复核的结论（本轮结论字段未写入）"
-    assert values[1][0] == "控制目标编号"
-    assert any(str(row[0]) == "1.1" for row in values[2:])
-    assert any("缺少可回听的录音证据" in str(row[2]) for row in values[2:])
+    assert "待复核清单" not in workbook.sheetnames
+    sheet = workbook["RCM"]
+    status_col = _review_column(sheet, "Evidence Review Status")
+    issue_col = _review_column(sheet, "Evidence Review Issue")
+    assert sheet.cell(2, status_col).value == "待人工复核"
+    assert "缺少可回听的录音证据" in str(sheet.cell(2, issue_col).value)
 
 
-def test_pending_review_sheet_records_sanitizer_issues() -> None:
+def test_inline_review_columns_record_sanitizer_issues() -> None:
     analysis = _analysis_for_objective("1", "每月编制银行对账。")
     exported = export_workpaper(
         _provided_template_bytes(),
@@ -363,13 +406,30 @@ def test_pending_review_sheet_records_sanitizer_issues() -> None:
         ],
     )
     workbook = load_workbook(BytesIO(exported))
-    sheet = workbook["待复核清单"]
-    values = list(sheet.values)
+    sheet = workbook["Sheet"]
+    status_col = _review_column(sheet, "Evidence Review Status")
+    issue_col = _review_column(sheet, "Evidence Review Issue")
 
-    assert sheet["A3"].value == "1"
-    assert "原话片段与引文不一致" in str(sheet["C3"].value)
-    assert values[1][3] == "访谈批次"
-    assert sheet.max_row == 3
+    assert sheet.cell(2, status_col).value == "待人工复核"
+    assert "原话片段与引文不一致" in str(sheet.cell(2, issue_col).value)
+
+
+def test_inline_review_marks_manual_override_as_released() -> None:
+    analysis = _analysis_for_objective("1", "每月编制银行对账。")
+    analysis.results[0] = analysis.results[0].model_copy(
+        update={
+            "manual_review_override": True,
+            "manual_review_note": "已人工核对录音，确认结论成立。",
+            "validation_warning": "原结论证据不足",
+        }
+    )
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    sheet = load_workbook(BytesIO(exported))["Sheet"]
+    status_col = _review_column(sheet, "Evidence Review Status")
+    suggestion_col = _review_column(sheet, "Review Suggestion")
+
+    assert sheet.cell(2, status_col).value == "已放行"
+    assert "已人工核对录音" in str(sheet.cell(2, suggestion_col).value)
 
 
 def test_follow_up_export_appends_analysis_without_replacing_prior_round() -> None:
@@ -400,7 +460,49 @@ def test_export_includes_evidence_recording_and_time_range_in_reference() -> Non
     exported = export_workpaper(_provided_template_bytes(), analysis)
     worksheet = load_workbook(BytesIO(exported))["Sheet"]
 
-    assert worksheet["J2"].value == "interview.wav [recording-1] 12s–18s"
+    assert worksheet["J2"].value == "interview.wav：00:00:00–00:00:33"
+
+
+def test_reference_merges_close_intervals_and_formats_clock() -> None:
+    row = RCMRowAnalysis(
+        objective_no="1",
+        current_control_activities="",
+        control_frequency="",
+        walkthrough_document="",
+        control_gap="",
+        deficiency="",
+        is_deficiency=False,
+        reference="",
+        evidence=[
+            EvidenceReference(
+                source_id="rec-1", source_name="A.wav", start=1230, end=1235, quote="q1"
+            ),
+            EvidenceReference(
+                source_id="rec-1", source_name="A.wav", start=1236, end=1240, quote="q2"
+            ),
+            EvidenceReference(
+                source_id="rec-1", source_name="A.wav", start=1241, end=1244, quote="q3"
+            ),
+            EvidenceReference(
+                source_id="rec-1", source_name="A.wav", start=1270, end=1275, quote="q4"
+            ),
+            EvidenceReference(
+                source_id="rec-1", source_name="A.wav", start=1400, end=1405, quote="q5"
+            ),
+            EvidenceReference(
+                source_id="rec-2", source_name="B.wav", start=88, end=92, quote="q6"
+            ),
+        ],
+    )
+
+    reference = _reference_with_sources(row)
+
+    # A.wav: 30s gap (1244->1270) merges under the 60s rule; 156s gap (1275->1400) stays separate.
+    # 每段显示区间前后各扩 15s 缓冲。
+    assert reference == (
+        "A.wav：00:20:15–00:21:30；00:23:05–00:23:40\n"
+        "B.wav：00:01:13–00:01:47"
+    )
 
 
 def _analysis_for_objective(objective_no: str, text: str) -> RCMRootAnalysis:

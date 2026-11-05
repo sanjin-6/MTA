@@ -171,6 +171,116 @@ export function formatClipTimestamp(seconds: number): string {
   return timestamp.startsWith("00:") ? timestamp.slice(3) : timestamp;
 }
 
+const REFERENCE_INTERVAL_MERGE_GAP_SECONDS = 60;
+const REFERENCE_DISPLAY_PADDING_SECONDS = 15;
+
+// 镜像后端 _reference_with_sources：只输出系统根据证据合并后的“录音名：时间段”。
+export function formatReferenceWithSources(result: RCMRowAnalysis): string {
+  const rangesBySource = new Map<string, Array<[number, number]>>();
+  const namesBySource = new Map<string, string>();
+  for (const evidence of result.evidence) {
+    let start = evidence.start;
+    let end = evidence.end;
+    if (start > end) [start, end] = [end, start];
+    const key = evidence.source_id || evidence.source_name || "录音";
+    const list = rangesBySource.get(key) ?? [];
+    list.push([start, end]);
+    rangesBySource.set(key, list);
+    if (evidence.source_name && !namesBySource.has(key)) {
+      namesBySource.set(key, evidence.source_name);
+    }
+  }
+  const lines: string[] = [];
+  for (const [key, spans] of rangesBySource) {
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const merged: Array<[number, number]> = [];
+    for (const [start, end] of spans) {
+      const last = merged[merged.length - 1];
+      if (last && start <= last[1] + REFERENCE_INTERVAL_MERGE_GAP_SECONDS) {
+        last[1] = Math.max(last[1], end);
+      } else {
+        merged.push([start, end]);
+      }
+    }
+    const name = namesBySource.get(key) || (key === "录音" ? "录音" : `录音[${key}]`);
+    const ranges = merged
+      .map(
+        ([start, end]) =>
+          `${formatTimestamp(Math.max(0, start - REFERENCE_DISPLAY_PADDING_SECONDS))}–${formatTimestamp(end + REFERENCE_DISPLAY_PADDING_SECONDS)}`,
+      )
+      .join("；");
+    lines.push(`${name}：${ranges}`);
+  }
+  return lines.join("\n");
+}
+
+// 镜像后端 _numbered_text：按行拆分、逐行去重、统一编号。
+export function formatNumberedText(text: string): string {
+  const items: string[] = [];
+  for (const line of (text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed && !items.includes(trimmed)) items.push(trimmed);
+  }
+  if (!items.length) return "";
+  return items.map((item, index) => `${index + 1}. ${item}`).join("\n");
+}
+
+function snippetKey(text: string): string {
+  return (text || "").replace(/[\s。．.；;，,、：:！!？?"'“”‘’]+/g, "");
+}
+
+// 镜像后端 _source_quote_snippets：逐条去重并编号。
+export function formatSourceQuoteSnippets(result: RCMRowAnalysis): string {
+  const snippets: string[] = [];
+  const seen = new Set<string>();
+  for (const snippet of result.source_quote_snippets ?? []) {
+    const text = snippet.trim();
+    const key = snippetKey(text);
+    if (text && key && !seen.has(key)) {
+      seen.add(key);
+      snippets.push(text);
+    }
+  }
+  if (!snippets.length) return "";
+  return snippets.map((snippet, index) => `${index + 1}. 「${snippet}」`).join("\n");
+}
+
+// 镜像后端导出：复核状态/问题/建议三列。
+export function formatReviewColumns(result: RCMRowAnalysis): {
+  status: string;
+  issue: string;
+  suggestion: string;
+  tone: "pending" | "released" | "";
+} {
+  if (isRcmEvidenceOverrideConfirmed(result)) {
+    return {
+      status: "已放行",
+      issue: "",
+      suggestion: (result.manual_review_note ?? "").trim(),
+      tone: "released",
+    };
+  }
+  const labels: string[] = [];
+  const warning = result.validation_warning ?? "";
+  if (warning.includes("导出校验未通过") || warning.includes("控制频率")) {
+    labels.push(warning);
+  }
+  const missingEvidence = !result.evidence.length
+    || result.evidence.some((evidence) => !(evidence.quote ?? "").trim());
+  if (missingEvidence && !labels.includes("缺少可回听的录音证据")) {
+    labels.push("缺少可回听的录音证据");
+  }
+  if (!labels.length) {
+    return { status: "", issue: "", suggestion: "", tone: "" };
+  }
+  return {
+    status: "待人工复核",
+    issue: labels.join("；"),
+    suggestion: "回听录音或核对逐字稿后补全结论，或标记证据充足放行后重新导出。",
+    tone: "pending",
+  };
+}
+
 export function clampPlaybackTime(seconds: number, start: number, end: number): number {
   return Math.min(end, Math.max(start, seconds));
 }

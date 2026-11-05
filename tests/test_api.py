@@ -90,9 +90,26 @@ def test_export_sanitizes_unverifiable_evidence_and_lists_pending_review() -> No
     assert response.status_code == 200
     assert response.headers["x-pending-review-count"] == "1"
     workbook = load_workbook(BytesIO(response.content))
-    assert "待复核清单" in workbook.sheetnames
-    pending_rows = list(workbook["待复核清单"].values)
-    assert any(str(row[0]) == "1" for row in pending_rows[2:])
+    assert "待复核清单" not in workbook.sheetnames
+    main_sheet = next(
+        name for name in workbook.sheetnames if not name.startswith("__MTA")
+    )
+    sheet = workbook[main_sheet]
+    status_col = None
+    issue_col = None
+    for header_row in range(1, min(sheet.max_row, 50) + 1):
+        for column in range(1, sheet.max_column + 1):
+            header = str(sheet.cell(header_row, column).value or "").strip()
+            if header == "Evidence Review Status":
+                status_col = column
+            elif header == "Evidence Review Issue":
+                issue_col = column
+    assert status_col is not None and issue_col is not None
+    statuses = {
+        str(sheet.cell(row, status_col).value)
+        for row in range(1, sheet.max_row + 1)
+    }
+    assert "待人工复核" in statuses
 
 
 def test_voiceprint_registration_listing_and_deletion(

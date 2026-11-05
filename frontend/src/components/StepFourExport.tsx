@@ -9,21 +9,15 @@ import {
 
 import type { RCMObjective, RCMRootAnalysis, RCMRowAnalysis } from "../types";
 import {
+  formatNumberedText,
+  formatReferenceWithSources,
+  formatReviewColumns,
+  formatSourceQuoteSnippets,
   getRcmExportValidationIssues,
   isRcmDefectAssessmentPending,
   rcmPendingLabel,
 } from "../workflow";
 import EvidenceOverrideControl from "./EvidenceOverrideControl";
-
-function changeTypeClass(changeType: string | undefined): string {
-  if (changeType === "新增缺陷") return "text-rose-700 bg-rose-50 border-rose-200";
-  if (changeType === "状态修正") return "text-amber-700 bg-amber-50 border-amber-200";
-  return "text-slate-600 bg-slate-50 border-slate-200";
-}
-
-function changeTypeLabel(changeType: string | undefined): string {
-  return changeType || "—";
-}
 
 export default function StepFourExport({
   objectives,
@@ -55,7 +49,7 @@ export default function StepFourExport({
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-700">STEP 05 · WORKPAPER EXPORT</p>
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">归类结果表格与导出</h1>
-          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">下载文件将沿用上传的 RCM 工作簿、工作表和原有版式，在对应控制目标行写入本轮保留的结论；若模板没有结论列，会在原表右侧补充必要列。下方为结果预览，实际导出的 Excel 不会替换成此预览表格格式。</p>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-600">下载文件将沿用上传的 RCM 工作簿、工作表和原有版式，在对应控制目标行写入本轮保留的结论；若模板没有结论列，会在原表右侧补充必要列。下方预览的列与内容格式（控制活动编号、合并时间段、原话片段编号、复核状态）与导出的 Excel 保持一致。</p>
         </div>
         <button
           type="button"
@@ -102,33 +96,33 @@ export default function StepFourExport({
           {!results.length && <span className="text-xs text-slate-500">删除的结论不会写入本轮新增内容</span>}
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[1100px] border-collapse text-left text-xs leading-5">
+          <table className="w-full min-w-[1200px] border-collapse text-left text-xs leading-5">
             <thead>
               <tr className="bg-slate-100 text-slate-700">
-                <th className="border-b border-slate-200 px-3 py-3">目标编号</th>
-                <th className="border-b border-slate-200 px-3 py-3">控制目标</th>
-                <th className="border-b border-slate-200 px-3 py-3">历史状态</th>
-                <th className="border-b border-slate-200 px-3 py-3">更新后状态</th>
-                <th className="border-b border-slate-200 px-3 py-3">变更类型</th>
-                <th className="border-b border-slate-200 px-3 py-3">实际控制活动</th>
-                <th className="border-b border-slate-200 px-3 py-3">控制频率</th>
-                <th className="border-b border-slate-200 px-3 py-3">走访记录</th>
-                <th className="border-b border-slate-200 px-3 py-3">控制差距</th>
-                <th className="border-b border-slate-200 px-3 py-3">缺陷识别</th>
-                <th className="border-b border-slate-200 px-3 py-3">证据来源</th>
+                <th className="border-b border-slate-200 px-3 py-3">Control objective No.</th>
+                <th className="border-b border-slate-200 px-3 py-3">Control objective</th>
+                <th className="border-b border-slate-200 px-3 py-3">Current Control Activities</th>
+                <th className="border-b border-slate-200 px-3 py-3">Frequency of control activities</th>
+                <th className="border-b border-slate-200 px-3 py-3">Walkthrough document</th>
+                <th className="border-b border-slate-200 px-3 py-3">Control gap noted</th>
+                <th className="border-b border-slate-200 px-3 py-3">Deficiency</th>
+                <th className="border-b border-slate-200 px-3 py-3">Reference</th>
+                <th className="border-b border-slate-200 px-3 py-3">Source Quote Snippets</th>
+                <th className="border-b border-slate-200 px-3 py-3">Evidence Review Status</th>
+                <th className="border-b border-slate-200 px-3 py-3">Evidence Review Issue</th>
+                <th className="border-b border-slate-200 px-3 py-3">Review Suggestion</th>
               </tr>
             </thead>
             <tbody>
-              {results.length ? results.map((result) => (
+              {results.length ? results.map((result) => {
+                const review = formatReviewColumns(result);
+                const reference = formatReferenceWithSources(result);
+                const snippets = formatSourceQuoteSnippets(result);
+                return (
                 <tr key={result.objective_no} className="align-top odd:bg-white even:bg-slate-50/70">
                   <td className="border-b border-slate-100 px-3 py-3 font-bold text-blue-800">{result.objective_no}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective || "—"}</td>
-                  <td className="border-b border-slate-100 px-3 py-3">{result.historical_status || "—"}</td>
-                  <td className="border-b border-slate-100 px-3 py-3 font-medium">{result.updated_status || "—"}</td>
-                  <td className="border-b border-slate-100 px-3 py-3">
-                    <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold ${changeTypeClass(result.change_type)}`}>{changeTypeLabel(result.change_type)}</span>
-                  </td>
-                  <td className="border-b border-slate-100 px-3 py-3">{result.current_control_activities || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3 whitespace-pre-wrap">{formatNumberedText(result.current_control_activities) || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_frequency || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3 text-slate-400" title="Walkthrough document 由审计员手工填写，不写入 AI 结果">手工填写</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_gap || "—"}</td>
@@ -152,20 +146,19 @@ export default function StepFourExport({
                             : "未识别到明确缺陷"}
                     {result.is_ai_inferred && <span className="ml-1 text-violet-700">（AI 推断）</span>}
                   </td>
+                  <td className="border-b border-slate-100 px-3 py-3 whitespace-pre-wrap break-all text-slate-600">{reference || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3 whitespace-pre-wrap break-all text-slate-600">{snippets || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">
-                    {result.evidence.length
-                      ? result.evidence.map((evidence, index) => (
-                          <span key={`${evidence.source_id}-${evidence.start}-${index}`} className="mb-1 block break-all text-slate-600">
-                            {evidence.source_name || evidence.source_id} · {Math.floor(evidence.start)}s–{Math.floor(evidence.end)}s
-                            {evidence.speaker ? ` · ${evidence.speaker}` : ""}
-                            {evidence.quote ? ` · “${evidence.quote}”` : ""}
-                          </span>
-                        ))
-                      : result.reference || "—"}
+                    {review.status ? (
+                      <span className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold ${review.tone === "released" ? "text-emerald-700 bg-emerald-50 border-emerald-200" : "text-amber-700 bg-amber-50 border-amber-200"}`}>{review.status}</span>
+                    ) : ("—")}
                   </td>
+                  <td className="border-b border-slate-100 px-3 py-3 break-words text-slate-600">{review.issue || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3 break-words text-slate-500">{review.suggestion || "—"}</td>
                 </tr>
-              )) : (
-                <tr><td colSpan={11} className="px-4 py-12 text-center text-sm text-slate-500">当前没有保留的归类结论。可导出原工作簿，保留其中已有内容。</td></tr>
+                );
+              }) : (
+                <tr><td colSpan={12} className="px-4 py-12 text-center text-sm text-slate-500">当前没有保留的归类结论。可导出原工作簿，保留其中已有内容。</td></tr>
               )}
             </tbody>
           </table>

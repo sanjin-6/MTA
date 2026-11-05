@@ -7,6 +7,10 @@ import {
   filterTranscriptSegments,
   filterRcmObjectives,
   formatClipTimestamp,
+  formatNumberedText,
+  formatReferenceWithSources,
+  formatReviewColumns,
+  formatSourceQuoteSnippets,
   getRcmExportValidationIssues,
   formatTimestamp,
   isRcmDefectAssessmentPending,
@@ -292,3 +296,69 @@ describe("transcript workflow", () => {
     expect(evidenceContext(conversation, "r1", 9, 10)).toBeNull();
   });
 });
+
+describe("export preview formatting mirrors the workbook", () => {
+  const baseResult: RCMRowAnalysis = {
+    objective_no: "1",
+    current_control_activities: "",
+    control_frequency: "",
+    walkthrough_document: "",
+    control_gap: "",
+    deficiency: "",
+    is_deficiency: false,
+    reference: "",
+    evidence: [],
+  };
+
+  it("numbers control activity lines and drops duplicates", () => {
+    expect(formatNumberedText("第一项\n第二项\n第一项")).toBe("1. 第一项\n2. 第二项");
+    expect(formatNumberedText("只有一项")).toBe("1. 只有一项");
+    expect(formatNumberedText("")).toBe("");
+  });
+
+  it("numbers and dedupes source quote snippets", () => {
+    expect(formatSourceQuoteSnippets({
+      ...baseResult,
+      source_quote_snippets: ["原话一", "原话二", "原话一"],
+    })).toBe("1. 「原话一」\n2. 「原话二」");
+  });
+
+  it("merges evidence ranges per source into HH:MM:SS spans", () => {
+    const reference = formatReferenceWithSources({
+      ...baseResult,
+      evidence: [
+        { source_id: "r1", source_name: "访谈.wav", start: 2, end: 4 },
+        { source_id: "r1", source_name: "访谈.wav", start: 5, end: 8 },
+        { source_id: "r1", source_name: "访谈.wav", start: 200, end: 210 },
+      ],
+    });
+    expect(reference).toBe("访谈.wav：00:00:00–00:00:23；00:03:05–00:03:45");
+  });
+
+  it("marks rows with missing evidence as pending review", () => {
+    const review = formatReviewColumns({ ...baseResult });
+    expect(review.status).toBe("待人工复核");
+    expect(review.issue).toContain("缺少可回听的录音证据");
+    expect(review.tone).toBe("pending");
+  });
+
+  it("marks overridden rows as released", () => {
+    const review = formatReviewColumns({
+      ...baseResult,
+      manual_review_override: true,
+      manual_review_note: "已回听确认",
+    });
+    expect(review.status).toBe("已放行");
+    expect(review.suggestion).toBe("已回听确认");
+    expect(review.tone).toBe("released");
+  });
+
+  it("leaves status empty when evidence is present and no warning", () => {
+    const review = formatReviewColumns({
+      ...baseResult,
+      evidence: [{ source_id: "r1", start: 1, end: 2, quote: "原话" }],
+    });
+    expect(review.status).toBe("");
+  });
+});
+

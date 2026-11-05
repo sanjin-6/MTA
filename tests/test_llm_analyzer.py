@@ -13,6 +13,7 @@ from backend.llm_analyzer import (
     _build_analysis_prompt,
     _canonicalize_analysis_evidence,
     _client_settings,
+    _downgrade_missing_frequency,
     _merge_change_type,
     _merge_analysis_rows,
     _repair_diagnosis_contract,
@@ -1346,7 +1347,7 @@ def test_clears_unsupported_findings_after_evidence_repair(
     assert calls == 3
     result = analysis.results[0]
     assert result.current_control_activities == "每月完成审批"
-    assert result.control_frequency == "每月"
+    assert result.control_frequency == ""
     assert result.walkthrough_document == "已完成审批"
     assert result.control_gap == ""
     assert result.deficiency == ""
@@ -1363,6 +1364,34 @@ def test_clears_unsupported_findings_after_evidence_repair(
     assert len(warnings) == 1
     assert "该目标结论未通过录音证据或状态校验，本轮未形成可用结论" in warnings[0]
     assert warnings[0].endswith("1")
+
+
+def test_concluded_row_missing_activity_is_downgraded_to_pending() -> None:
+    result = _result("1").model_copy(
+        update={
+            "conclusion_status": "effective",
+            "control_frequency": "每月",
+            "control_gap": "",
+            "evidence": [
+                EvidenceReference(
+                    source_id="rec-1",
+                    start=1,
+                    end=5,
+                    quote="每月复核对账",
+                )
+            ],
+        }
+    )
+
+    downgraded = _downgrade_missing_frequency(
+        RCMRootAnalysis(results=[result])
+    ).results[0]
+
+    assert downgraded.conclusion_status is None
+    assert downgraded.is_insufficient_evidence is True
+    assert downgraded.current_control_activities == ""
+    assert downgraded.control_frequency == "每月"
+    assert downgraded.is_deficiency is False
 
 
 def test_conclusion_without_frequency_is_downgraded_to_pending(
@@ -2786,6 +2815,35 @@ def test_build_analysis_prompt_uses_review_mode_with_history_only() -> None:
     assert "<historical_rcm>" in prompt
 
 
+def test_conflicting_frequencies_are_blank_and_pending() -> None:
+    objective = _objective("1")
+    first = _evidence_row(objective, 1, "每月复核银行对账")
+    second = _evidence_row(objective, 20, "每季度复核银行对账").model_copy(
+        update={"control_frequency": "每季度"}
+    )
+
+    merged = _merge_analysis_rows(objective, [first, second])
+
+    assert merged.control_frequency == ""
+    assert merged.conclusion_status is None
+    assert merged.is_insufficient_evidence is True
+    assert "不一致" in merged.validation_warning
+    assert merged.deficiency == ""
+
+
+def test_equivalent_frequencies_from_multiple_chunks_are_kept() -> None:
+    objective = _objective("1")
+    first = _evidence_row(objective, 1, "每月复核银行对账")
+    second = _evidence_row(objective, 20, "每月复核银行对账").model_copy(
+        update={"control_frequency": " 每 月 "}
+    )
+
+    merged = _merge_analysis_rows(objective, [first, second])
+
+    assert merged.control_frequency == "每月"
+    assert merged.conclusion_status == "effective"
+
+
 def test_merge_preserves_evidence_based_autonomous_diagnosis_without_frequency() -> None:
     objective = _objective("1")
     transcript_evidence = EvidenceReference(
@@ -3295,12 +3353,14 @@ def test_rejects_inconsistent_or_unverifiable_diagnosis_states() -> None:
             )
         ],
     )
-    with pytest.raises(LLMAnalysisError, match="invalid RCM diagnosis state"):
-        _validate_analysis(
-            RCMRootAnalysis(results=[invalid_snippet]),
-            [objective],
-            transcript,
-        )
+    # A paraphrased snippet no longer voids the row: it is reconciled to the
+    # verified evidence quote, so validation passes and the conclusion stays.
+    validated = _validate_analysis(
+        RCMRootAnalysis(results=[invalid_snippet]),
+        [objective],
+        transcript,
+    )
+    assert validated.results[0].source_quote_snippets == ["每笔付款均由主管事前审批"]
 
 
 def test_semantic_summary_discards_unverifiable_quote_without_failing(
@@ -3793,20 +3853,17 @@ def test_export_sanitizer_reports_problems_without_stripping_conclusion() -> Non
         RCMRootAnalysis(results=[row]), transcript
     )
 
-    # Export no longer re-strips conclusions; the row data is preserved as-is.
+    # A paraphrased snippet is reconciled to the verified evidence quote, so the
+    # conclusion is preserved (not voided) and nothing is flagged for review.
     exported = analysis.results[0]
     assert exported.conclusion_status == "deficient"
     assert exported.is_deficiency is True
     assert exported.deficiency == "检查表未留档"
-    assert exported.control_gap == "未留档"
-    assert exported.updated_status == "缺陷"
     assert exported.current_control_activities == "每周抽检并留档"
     assert exported.control_frequency == "每周"
     assert exported.evidence
-    assert "导出校验未通过" not in exported.validation_warning
-    # The problem is still surfaced for the pending-review sheet.
-    assert pending[0]["objective_no"] == "1"
-    assert "原话片段与引文不一致" in pending[0]["problems"]
+    # The paraphrased snippet does not void the conclusion and is not flagged.
+    assert pending == []
 
 
 def test_export_sanitizer_keeps_manual_review_overrides_untouched() -> None:

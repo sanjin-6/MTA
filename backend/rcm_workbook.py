@@ -33,6 +33,10 @@ class _RCMLayout:
     gap_column: int | None
     deficiency_column: int | None
     reference_column: int | None
+    review_status_column: int | None = None
+    review_issue_column: int | None = None
+    review_suggestion_column: int | None = None
+    source_quotes_column: int | None = None
 
 
 def _normalize_header(value: object) -> str:
@@ -98,6 +102,14 @@ def _find_layout(workbook: Workbook) -> _RCMLayout:
                     output_columns["deficiency"] = column_number
                 elif header.startswith("reference"):
                     output_columns["reference"] = column_number
+                elif header == "evidencereviewstatus":
+                    output_columns["review_status"] = column_number
+                elif header == "evidencereviewissue":
+                    output_columns["review_issue"] = column_number
+                elif header == "reviewsuggestion":
+                    output_columns["review_suggestion"] = column_number
+                elif header in {"sourcequotesnippets", "sourcequote", "originalquotes"}:
+                    output_columns["source_quotes"] = column_number
             if objective_column is not None:
                 if procedure_column is None:
                     raise ValueError(
@@ -115,6 +127,10 @@ def _find_layout(workbook: Workbook) -> _RCMLayout:
                     gap_column=output_columns.get("gap"),
                     deficiency_column=output_columns.get("deficiency"),
                     reference_column=output_columns.get("reference"),
+                    review_status_column=output_columns.get("review_status"),
+                    review_issue_column=output_columns.get("review_issue"),
+                    review_suggestion_column=output_columns.get("review_suggestion"),
+                    source_quotes_column=output_columns.get("source_quotes"),
                 )
 
     raise ValueError(
@@ -205,6 +221,10 @@ def _complete_output_columns(workbook: Workbook, layout: _RCMLayout) -> _RCMLayo
         ("gap_column", "Control gap noted"),
         ("deficiency_column", "Deficiency"),
         ("reference_column", "Reference"),
+        ("source_quotes_column", "Source Quote Snippets"),
+        ("review_status_column", "Evidence Review Status"),
+        ("review_issue_column", "Evidence Review Issue"),
+        ("review_suggestion_column", "Review Suggestion"),
     )
     columns = {name: getattr(layout, name) for name, _ in output_headers}
     template_column = next((column for column in columns.values() if column is not None), layout.procedure_column)
@@ -298,7 +318,10 @@ def export_workpaper(
             continue
         if result.validation_warning:
             labels = flagged.setdefault(result.objective_no, [])
-            if "导出校验未通过" in result.validation_warning and not labels:
+            if (
+                "导出校验未通过" in result.validation_warning
+                or "控制频率" in result.validation_warning
+            ) and not labels:
                 labels.append(result.validation_warning)
         if not result.evidence or any(
             not evidence.quote.strip() for evidence in result.evidence
@@ -320,11 +343,12 @@ def export_workpaper(
     for objective_no, result in result_by_identifier.items():
         row_number = row_by_identifier[objective_no]
         values = (
-            (layout.activity_column, result.current_control_activities),
+            (layout.activity_column, _numbered_text(result.current_control_activities)),
             (layout.frequency_column, result.control_frequency),
             (layout.gap_column, result.control_gap),
             (layout.deficiency_column, result.deficiency),
             (layout.reference_column, _reference_with_sources(result)),
+            (layout.source_quotes_column, _source_quote_snippets(result)),
         )
         for column, value in values:
             assert column is not None
@@ -341,35 +365,55 @@ def export_workpaper(
             font.color = "9C0006"
             deficiency_cell.font = font
 
-    flagged_issues = [
-        (objective_no, labels)
+    flagged_issues = {
+        objective_no: labels
         for objective_no, labels in flagged.items()
         if labels and objective_no not in {
             result.objective_no
             for result in result_by_identifier.values()
             if result.manual_review_override
         }
-    ]
-    if flagged_issues:
-        if pending_sheet is None:
-            pending_sheet = workbook.create_sheet(_PENDING_REVIEW_SHEET)
-            pending_sheet.append([_PENDING_REVIEW_HEADER])
-            pending_sheet.append(
-                ["控制目标编号", "控制目标", "问题", "访谈批次", "生成时间(UTC)", "处理建议"]
-            )
-        timestamp = datetime.now(timezone.utc).isoformat()
-        for objective_no, labels in sorted(flagged_issues):
-            result = result_by_identifier.get(objective_no)
-            pending_sheet.append(
-                [
-                    objective_no,
-                    result.control_objective if result else "",
-                    "；".join(labels),
-                    batch_number,
-                    timestamp,
-                    "回听录音或核对逐字稿后，在溯源页补全结论，或标记证据充足放行后重新导出。",
-                ]
-            )
+    }
+    if result_by_identifier:
+        for objective_no, result in result_by_identifier.items():
+            row_number = row_by_identifier[objective_no]
+            if objective_no in flagged_issues:
+                review_status = "待人工复核"
+                review_issue = "；".join(flagged_issues[objective_no])
+                review_suggestion = (
+                    "回听录音或核对逐字稿后补全结论，或标记证据充足放行后重新导出。"
+                )
+                status_fill = "FEF3C7"
+            elif result.manual_review_override:
+                review_status = "已放行"
+                review_issue = ""
+                review_suggestion = result.manual_review_note.strip()
+                status_fill = "D1FAE5"
+            else:
+                review_status = ""
+                review_issue = ""
+                review_suggestion = ""
+                status_fill = ""
+            for column, value in (
+                (layout.review_status_column, review_status),
+                (layout.review_issue_column, review_issue),
+                (layout.review_suggestion_column, review_suggestion),
+            ):
+                if column is None:
+                    continue
+                worksheet.cell(row_number, column).value = value
+            if status_fill and layout.review_status_column is not None:
+                status_cell = worksheet.cell(row_number, layout.review_status_column)
+                status_cell.fill = PatternFill(
+                    fill_type="solid", fgColor=status_fill
+                )
+
+    # The standalone "待复核清单" sheet is superseded by the inline review columns;
+    # clear any sheet left over from a previous export so old rows do not mislead.
+    if pending_sheet is not None:
+        for row in pending_sheet.iter_rows(min_row=3):
+            for cell in row:
+                cell.value = None
 
     overrides = [result for result in result_by_identifier.values() if result.manual_review_override]
     if overrides:
@@ -410,11 +454,81 @@ def _append_analysis(
     return f"{previous}\n\n【访谈批次 {batch_number}】\n{current}"
 
 
-def _reference_with_sources(result: RCMRowAnalysis) -> str:
-    references = [result.reference.strip()] if result.reference.strip() else []
-    references.extend(
-        f"{evidence.source_name or '录音'} [{evidence.source_id}] "
-        f"{evidence.start:g}s–{evidence.end:g}s"
-        for evidence in result.evidence
+_REFERENCE_INTERVAL_MERGE_GAP_SECONDS = 60.0
+# 显示的录音时间段在合并结果前后各扩一点，补偿 ASR 行时间与真实出声位置的几秒误差，
+# 让真实语音基本落在展示区间内。
+_REFERENCE_DISPLAY_PADDING_SECONDS = 15.0
+
+
+def _numbered_text(text: str) -> str:
+    items: list[str] = []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped and stripped not in items:
+            items.append(stripped)
+    if not items:
+        return ""
+    return "\n".join(
+        f"{index}. {item}" for index, item in enumerate(items, start=1)
     )
-    return "\n".join(references)
+
+
+def _snippet_key(text: str) -> str:
+    return re.sub(r"[\s。．.；;，,、：:！!？?\"'“”‘’]+", "", text or "")
+
+
+def _source_quote_snippets(result: RCMRowAnalysis) -> str:
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for snippet in result.source_quote_snippets:
+        text = snippet.strip()
+        key = _snippet_key(text)
+        if text and key and key not in seen:
+            seen.add(key)
+            snippets.append(text)
+    if not snippets:
+        return ""
+    return "\n".join(
+        f"{index}. 「{snippet}」" for index, snippet in enumerate(snippets, start=1)
+    )
+
+
+def _format_clock(seconds: float) -> str:
+    total = int(round(seconds))
+    if total < 0:
+        total = 0
+    return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
+
+
+def _reference_with_sources(result: RCMRowAnalysis) -> str:
+    ranges_by_source: dict[str, list[tuple[float, float]]] = {}
+    names_by_source: dict[str, str] = {}
+    for evidence in result.evidence:
+        start, end = evidence.start, evidence.end
+        if start > end:
+            start, end = end, start
+        key = evidence.source_id or evidence.source_name or "录音"
+        ranges_by_source.setdefault(key, []).append((start, end))
+        if evidence.source_name and key not in names_by_source:
+            names_by_source[key] = evidence.source_name
+    evidence_bounds: list[str] = []
+    for key, spans in ranges_by_source.items():
+        spans.sort()
+        merged: list[list[float]] = []
+        for start, end in spans:
+            if merged and start <= merged[-1][1] + _REFERENCE_INTERVAL_MERGE_GAP_SECONDS:
+                # Same recording, close or overlapping: fold into one span so the
+                # reviewer sees a handful of ranges instead of every snippet.
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        name = names_by_source.get(key)
+        if not name:
+            name = "录音" if key == "录音" else f"录音[{key}]"
+        ranges = "；".join(
+            f"{_format_clock(max(0.0, start - _REFERENCE_DISPLAY_PADDING_SECONDS))}"
+            f"–{_format_clock(end + _REFERENCE_DISPLAY_PADDING_SECONDS)}"
+            for start, end in merged
+        )
+        evidence_bounds.append(f"{name}：{ranges}")
+    return "\n".join(evidence_bounds)

@@ -446,6 +446,47 @@ def _evidence_reference_problem(
     return None
 
 
+def _reconcile_source_quote_snippets(result: RCMRowAnalysis) -> None:
+    """Align the model's "source quote snippets" with verified evidence quotes.
+
+    The snippets are a derived field the model often paraphrases, while the
+    evidence quotes have already been realigned to the verbatim transcript.
+    Instead of voiding a whole diagnosis because a snippet is not verbatim, keep
+    the snippets that do appear in verified evidence and, when none do, fall
+    back to the verified evidence quotes themselves. Only when there is no
+    verified evidence at all is the value left untouched (so genuine
+    "no evidence" cases are still handled by the normal downgrade path).
+    """
+    if (
+        result.conclusion_status not in {"effective", "deficient"}
+        and not result.is_insufficient_evidence
+    ):
+        return
+    quotes = [
+        evidence.quote
+        for evidence in result.evidence
+        if _normalize_evidence_text(evidence.quote)
+    ]
+    if not quotes:
+        return
+    normalized_quotes = [_normalize_evidence_text(quote) for quote in quotes]
+    joined = "".join(normalized_quotes)
+    kept: list[str] = []
+    for snippet in result.source_quote_snippets:
+        normalized = _normalize_evidence_text(snippet)
+        if not normalized:
+            continue
+        if normalized in joined or any(
+            normalized in quote for quote in normalized_quotes
+        ):
+            if snippet not in kept:
+                kept.append(snippet)
+    if not kept:
+        kept = list(dict.fromkeys(quotes))
+    if kept != result.source_quote_snippets:
+        result.source_quote_snippets = kept
+
+
 def _validate_analysis(
     analysis: RCMRootAnalysis,
     objectives: list[RCMObjective],
@@ -475,6 +516,7 @@ def _validate_analysis(
         result.control_objective = objectives_by_id[
             result.objective_no
         ].control_objective
+        _reconcile_source_quote_snippets(result)
     source_ids = (
         set(re.findall(r"\[source_id=([^;\]]+);", transcript))
         if transcript
@@ -1338,6 +1380,15 @@ def _objectives_missing_frequency(analysis: RCMRootAnalysis) -> set[str]:
     }
 
 
+def _objectives_missing_control_facts(analysis: RCMRootAnalysis) -> set[str]:
+    return {
+        result.objective_no
+        for result in analysis.results
+        if result.conclusion_status in {"effective", "deficient"}
+        and not (result.current_control_activities or "").strip()
+    }
+
+
 def _objectives_undecided_with_facts(analysis: RCMRootAnalysis) -> set[str]:
     """Objectives that extracted both facts but never gave a conclusion."""
     return {
@@ -1355,19 +1406,15 @@ def _downgrade_missing_frequency(
     analysis: RCMRootAnalysis,
     objectives: set[str] | None = None,
 ) -> RCMRootAnalysis:
-    """Turn a concluded row without a frequency fact into a pending row.
-
-    The three-state rule requires both the control activity and its frequency
-    before a row can be judged effective or deficient. When the model concludes
-    anyway, keep the extracted facts and verified evidence but drop the
-    conclusion instead of exporting a "compliant" row with an empty frequency.
-    """
+    """Turn conclusions without both control activity and frequency into pending rows."""
     results = []
     for result in analysis.results:
+        missing_activity = not (result.current_control_activities or "").strip()
+        missing_frequency = not (result.control_frequency or "").strip()
         if (
             (objectives is None or result.objective_no in objectives)
             and result.conclusion_status in {"effective", "deficient"}
-            and not (result.control_frequency or "").strip()
+            and (missing_activity or missing_frequency)
         ):
             results.append(
                 result.model_copy(
@@ -2046,10 +2093,12 @@ def _analyze_rcm_batch(
             transcript,
         )
         missing_frequency = _objectives_missing_frequency(validated)
-        if missing_frequency and warning_callback:
+        missing_activity = _objectives_missing_control_facts(validated)
+        if (missing_frequency or missing_activity) and warning_callback:
+            missing = sorted(missing_frequency | missing_activity)
             warning_callback(
-                "以下目标结论缺少控制频率，已降级为待判断并保留控制活动与证据："
-                + "、".join(sorted(missing_frequency))
+                "以下目标缺少控制活动或控制频率，已降级为待判断并保留事实与证据："
+                + "、".join(missing)
             )
         return _downgrade_missing_frequency(validated)
     objectives = uncached_objectives
@@ -2194,24 +2243,25 @@ def _analyze_rcm_batch(
                 continue
 
             missing_frequency = _objectives_missing_frequency(analysis)
+            missing_activity = _objectives_missing_control_facts(analysis)
             undecided = (
                 _objectives_undecided_with_facts(analysis)
                 if allow_decision_repair
                 else set()
             )
-            if not missing_frequency and not undecided:
+            if not missing_frequency and not missing_activity and not undecided:
                 break
             if repair_attempts >= EVIDENCE_REPAIR_ATTEMPTS:
-                if missing_frequency:
+                if missing_frequency or missing_activity:
+                    missing = sorted(missing_frequency | missing_activity)
                     logger.warning(
-                        "Downgrading concluded diagnoses without control frequency "
-                        "to pending: %s",
-                        ", ".join(sorted(missing_frequency)),
+                        "Downgrading concluded diagnoses without control facts to pending: %s",
+                        ", ".join(missing),
                     )
                     if warning_callback:
                         warning_callback(
-                            "以下目标结论缺少控制频率，已降级为待判断并保留控制活动与证据："
-                            + "、".join(sorted(missing_frequency))
+                            "以下目标缺少控制活动或控制频率，已降级为待判断并保留事实与证据："
+                            + "、".join(missing)
                         )
                     analysis = _downgrade_missing_frequency(analysis)
                 if undecided:
@@ -2225,6 +2275,11 @@ def _analyze_rcm_batch(
                             "以下目标已具备控制活动与频率但未给出结论，已保留为待定性："
                             + "、".join(sorted(undecided))
                         )
+                break
+            if not missing_frequency and not undecided:
+                # Only missing control-activity facts remain; the model repair
+                # prompt is frequency/undecided-specific, so stop here and let the
+                # final downgrade route these rows to pending for manual review.
                 break
             repair_attempts += 1
             if missing_frequency:
@@ -2410,10 +2465,12 @@ def _analyze_rcm_batch(
         transcript,
     )
     missing_frequency = _objectives_missing_frequency(combined)
-    if missing_frequency and warning_callback:
+    missing_activity = _objectives_missing_control_facts(combined)
+    if (missing_frequency or missing_activity) and warning_callback:
+        missing = sorted(missing_frequency | missing_activity)
         warning_callback(
-            "以下目标结论缺少控制频率，已降级为待判断并保留控制活动与证据："
-            + "、".join(sorted(missing_frequency))
+            "以下目标缺少控制活动或控制频率，已降级为待判断并保留事实与证据："
+            + "、".join(missing)
         )
     return _downgrade_missing_frequency(combined)
 
@@ -2493,6 +2550,28 @@ def _frequency_was_not_reported(value: str) -> bool:
     }
 
 
+def _normalized_frequency(value: str) -> str:
+    return re.sub(r"[\s。．.；;，,、：:]+", "", (value or "")).casefold()
+
+
+def _conflicting_frequencies(values: list[str]) -> list[str]:
+    """Return the distinct frequency texts when chunks disagree, else [].
+
+    Two chunks that describe a control's frequency differently cannot both be
+    right on the same row, and concatenating them just hides the conflict, so the
+    caller blanks the value and routes the row to manual review instead.
+    """
+    seen: dict[str, str] = {}
+    for value in values:
+        normalized = _normalized_frequency(value)
+        if not normalized:
+            continue
+        seen.setdefault(normalized, value.strip())
+    if len(seen) <= 1:
+        return []
+    return list(seen.values())
+
+
 def _merge_analysis_rows(
     objective: RCMObjective,
     partial_rows: list[RCMRowAnalysis],
@@ -2531,6 +2610,7 @@ def _merge_analysis_rows(
         for row in partial_rows
         if not _frequency_was_not_reported(row.control_frequency)
     ]
+    frequency_conflicts = _conflicting_frequencies(reported_frequencies)
     if deficient_rows:
         conclusion_status: Literal["effective", "deficient"] | None = "deficient"
     elif any(row.conclusion_status == "effective" for row in diagnosis_rows):
@@ -2548,6 +2628,31 @@ def _merge_analysis_rows(
             for snippet in row.source_quote_snippets
         )
     )
+    frequency_without_evidence = any(
+        not _frequency_was_not_reported(row.control_frequency) and not row.evidence
+        for row in partial_rows
+    )
+    frequency_review_reasons: list[str] = []
+    if frequency_without_evidence:
+        frequency_review_reasons.append(
+            "控制频率缺少可核验的逐字稿证据，已留空"
+        )
+    if frequency_conflicts:
+        frequency_review_reasons.append(
+            "不同逐字稿片段提取出的控制频率不一致，已留空"
+        )
+    frequency_requires_review = bool(frequency_review_reasons)
+    if frequency_requires_review:
+        conclusion_status = None
+        is_insufficient_evidence = True
+    unique_frequencies: list[str] = []
+    seen_frequency_norms: set[str] = set()
+    for value in reported_frequencies:
+        norm = _normalized_frequency(value)
+        if norm in seen_frequency_norms:
+            continue
+        seen_frequency_norms.add(norm)
+        unique_frequencies.append(value.strip())
     merged = RCMRowAnalysis(
         objective_no=objective.objective_no,
         rcm_id=_merge_text([row.rcm_id for row in partial_rows]) or objective.objective_no,
@@ -2572,7 +2677,9 @@ def _merge_analysis_rows(
         current_control_activities=_merge_text(
             [row.current_control_activities for row in partial_rows]
         ),
-        control_frequency=_merge_text(reported_frequencies, ignore_none=True),
+        control_frequency=(
+            "" if frequency_requires_review else _merge_text(unique_frequencies, ignore_none=True)
+        ),
         walkthrough_document=_merge_text(
             [row.walkthrough_document for row in partial_rows]
         ),
@@ -2588,8 +2695,20 @@ def _merge_analysis_rows(
         evidence=list(evidence_by_key.values()),
         validation_warning=_merge_text(
             [row.validation_warning for row in partial_rows]
+            + frequency_review_reasons
         ),
     )
+    if frequency_requires_review:
+        merged = merged.model_copy(
+            update={
+                "updated_status": "",
+                "change_type": "",
+                "deficiency": "",
+                "is_deficiency": False,
+                "defects_identified": None,
+                "is_ai_inferred": False,
+            }
+        )
     if _frequency_was_not_reported(merged.control_frequency):
         merged = merged.model_copy(update={"control_frequency": ""})
     if (
