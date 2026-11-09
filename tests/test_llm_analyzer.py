@@ -1920,6 +1920,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
     assert analysis.results[0].deficiency == "审批未完整执行"
     assert analysis.results[0].evidence == [
         EvidenceReference(
+            evidence_id="1-E1",
             source_id="s1",
             source_name="a.wav",
             start=0,
@@ -1928,6 +1929,7 @@ def test_long_transcript_is_split_and_partial_findings_are_merged(
             quote="第一段访谈证据",
         ),
         EvidenceReference(
+            evidence_id="1-E2",
             source_id="s2",
             source_name="b.wav",
             start=2,

@@ -9,7 +9,7 @@ from backend.rcm_workbook import (
     export_workpaper,
     read_rcm_objectives,
 )
-from backend.schemas import EvidenceReference, RCMRootAnalysis, RCMRowAnalysis
+from backend.schemas import ActivityPoint, EvidenceReference, RCMRootAnalysis, RCMRowAnalysis
 
 
 def _workbook_bytes() -> bytes:
@@ -347,6 +347,47 @@ def test_export_numbers_control_activities_lines() -> None:
     sheet = load_workbook(BytesIO(exported))["Sheet"]
     column = _review_column(sheet, "Current Control Activities")
     assert sheet.cell(2, column).value == "1. 第一项控制\n2. 第二项控制"
+
+
+def test_export_attaches_each_activity_to_matching_reference_ranges() -> None:
+    analysis = _analysis_for_objective(
+        "1",
+        "编制银行对账\n经理复核银行对账",
+    )
+    analysis.results[0].evidence = [
+        EvidenceReference(
+            source_id="recording-1",
+            source_name="interview.wav",
+            start=70,
+            end=75,
+            quote="编制银行对账",
+        ),
+        EvidenceReference(
+            source_id="recording-1",
+            source_name="interview.wav",
+            start=120,
+            end=125,
+            quote="经理复核银行对账",
+        ),
+    ]
+
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    sheet = load_workbook(BytesIO(exported))["Sheet"]
+    column = _review_column(sheet, "Current Control Activities")
+    value = sheet.cell(2, column).value
+
+    analysis.results[0].activity_points = [
+        ActivityPoint(activity_id="A1", text="1. 编制银行对账", evidence_ids=["E1"]),
+        ActivityPoint(activity_id="A2", text="2. 经理复核银行对账", evidence_ids=["E2"]),
+    ]
+    analysis.results[0].evidence[0].evidence_id = "E1"
+    analysis.results[0].evidence[1].evidence_id = "E2"
+    exported = export_workpaper(_provided_template_bytes(), analysis)
+    sheet = load_workbook(BytesIO(exported))["Sheet"]
+    value = sheet.cell(2, column).value
+
+    assert "1. 编制银行对账 [interview.wav：00:00:55–00:01:30]" in value
+    assert "2. 经理复核银行对账 [interview.wav：00:01:45–00:02:20]" in value
 
 
 def test_export_numbers_single_control_activity_line() -> None:

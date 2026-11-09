@@ -9,7 +9,7 @@ import {
 
 import type { RCMObjective, RCMRootAnalysis, RCMRowAnalysis } from "../types";
 import {
-  formatNumberedText,
+  formatActivityReferences,
   formatReferenceWithSources,
   formatReviewColumns,
   formatSourceQuoteSnippets,
@@ -122,7 +122,7 @@ export default function StepFourExport({
                 <tr key={result.objective_no} className="align-top odd:bg-white even:bg-slate-50/70">
                   <td className="border-b border-slate-100 px-3 py-3 font-bold text-blue-800">{result.objective_no}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{objectives.find((objective) => objective.objective_no === result.objective_no)?.control_objective || "—"}</td>
-                  <td className="border-b border-slate-100 px-3 py-3 whitespace-pre-wrap">{formatNumberedText(result.current_control_activities) || "—"}</td>
+                  <td className="border-b border-slate-100 px-3 py-3 whitespace-pre-wrap">{formatActivityReferences(result) || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_frequency || "—"}</td>
                   <td className="border-b border-slate-100 px-3 py-3 text-slate-400" title="Walkthrough document 由审计员手工填写，不写入 AI 结果">手工填写</td>
                   <td className="border-b border-slate-100 px-3 py-3">{result.control_gap || "—"}</td>

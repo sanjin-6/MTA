@@ -215,6 +215,25 @@ export function formatReferenceWithSources(result: RCMRowAnalysis): string {
 }
 
 // 镜像后端 _numbered_text：按行拆分、逐行去重、统一编号。
+export function formatActivityReferences(result: RCMRowAnalysis): string {
+  const points = result.activity_points ?? [];
+  if (!points.length) return formatNumberedText(result.current_control_activities);
+  const evidenceById = new Map(
+    result.evidence
+      .filter((evidence) => Boolean(evidence.evidence_id))
+      .map((evidence) => [evidence.evidence_id as string, evidence]),
+  );
+  return points.map((point) => {
+    const references = formatReferenceWithSources({
+      ...result,
+      evidence: point.evidence_ids
+        .map((evidenceId) => evidenceById.get(evidenceId))
+        .filter((evidence): evidence is NonNullable<typeof evidence> => Boolean(evidence)),
+    });
+    return references ? `${point.text} [${references}]` : point.text;
+  }).join("\\n");
+}
+
 export function formatNumberedText(text: string): string {
   const items: string[] = [];
   for (const line of (text || "").split("\n")) {

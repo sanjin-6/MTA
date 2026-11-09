@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from backend.schemas import (
     EvidenceReference,
     InterviewFact,
+    ActivityPoint,
     InterviewSemanticSummary,
     RCMObjective,
     RCMRootAnalysis,
@@ -1481,7 +1482,10 @@ _INCREMENTAL_INSTRUCTION = (
     "证据不足时状态留空，完全未提及时不输出任何新归类。历史状态仅可原样填入 historical_status。"
     "每个有归类内容的控制目标至少要有一段与该目标相关且可核验的录音 evidence；"
     "同一段或多段相关证据可共同支持该目标的归类，不要求每个字段各自对应一条专属 evidence。"
-    "每个 evidence 项必须引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
+    "current_control_activities 中每个独立活动必须在 activity_points 中有唯一 activity_id 和原文 text；"
+    "每个 activity_points.evidence_ids 只能引用同一结果中的 evidence_id。一个 evidence 可支持多个活动，"
+    "一个活动可引用多个 evidence；没有直接支持的活动 evidence_ids 必须为空，不得按相似度猜测。"
+    "每条 evidence 必须有唯一 evidence_id，并引用实际逐字稿中的 source_id、原始文件名、说话人和原话（quote），"
     "start/end 以秒为单位，不得编造或跨录音拼接；没有新证据时 evidence 使用空数组。"
     "所有文字字段使用繁体中文及港资／外资内审底稿用语，保持客观审慎。"
     "但 evidence.quote 与 source_quote_snippets 是例外：必须从逐字稿逐字复制原文连续片段，"
@@ -1508,7 +1512,8 @@ _OUTPUT_JSON_EXAMPLE = (
     '"change_type":"无变动|状态修正|新增缺陷","current_control_activities":"string",'
     '"control_frequency":"string","walkthrough_document":"string","control_gap":"string",'
     '"deficiency":"string","is_deficiency":false,"reference":"string",'
-    '"evidence":[{"source_id":"source id from transcript",'
+    '"activity_points":[{"activity_id":"A1","text":"单项控制活动原文","evidence_ids":["E1"]}],'
+    '"evidence":[{"evidence_id":"E1","source_id":"source id from transcript",'
     '"source_name":"file name from transcript","speaker":"说话人","quote":"原话",'
     '"start":0.0,"end":5.0}],"validation_warning":""}]}'
 )
@@ -2082,7 +2087,7 @@ def _analyze_rcm_batch(
             for result in cached_rows.values():
                 if result.validation_warning:
                     warning_callback(result.validation_warning)
-        validated = _validate_analysis(
+        validated = _normalize_activity_evidence_mapping(_validate_analysis(
             RCMRootAnalysis(
                 results=[
                     cached_rows[objective.objective_no]
@@ -2091,7 +2096,7 @@ def _analyze_rcm_batch(
             ),
             original_objectives,
             transcript,
-        )
+        ))
         missing_frequency = _objectives_missing_frequency(validated)
         missing_activity = _objectives_missing_control_facts(validated)
         if (missing_frequency or missing_activity) and warning_callback:
@@ -2171,8 +2176,10 @@ def _analyze_rcm_batch(
         analysis = request_analysis_with_retries()
         repair_attempts = 0
         while analysis is not None:
-            _repair_diagnosis_contract(
-                _canonicalize_analysis_evidence(analysis, transcript)
+            _normalize_activity_evidence_mapping(
+                _repair_diagnosis_contract(
+                    _canonicalize_analysis_evidence(analysis, transcript)
+                )
             )
             try:
                 _validate_analysis(analysis, objectives, transcript)
@@ -2441,8 +2448,10 @@ def _analyze_rcm_batch(
 
     if analysis is None:
         raise LLMAnalysisError(f"The {provider} model did not return a structured RCM analysis.")
-    validated = _downgrade_missing_frequency(
-        _validate_analysis(analysis, objectives, transcript)
+    validated = _normalize_activity_evidence_mapping(
+        _downgrade_missing_frequency(
+            _validate_analysis(analysis, objectives, transcript)
+        )
     )
     for objective, result in zip(objectives, validated.results, strict=True):
         fingerprint, _ = cache_entries[objective.objective_no]
@@ -2653,6 +2662,19 @@ def _merge_analysis_rows(
             continue
         seen_frequency_norms.add(norm)
         unique_frequencies.append(value.strip())
+    activity_points_by_id: dict[str, ActivityPoint] = {}
+    for row in partial_rows:
+        for point in row.activity_points:
+            current = activity_points_by_id.get(point.activity_id)
+            if current is None:
+                activity_points_by_id[point.activity_id] = point
+            else:
+                activity_points_by_id[point.activity_id] = current.model_copy(update={
+                    "evidence_ids": list(dict.fromkeys(
+                        [*current.evidence_ids, *point.evidence_ids]
+                    )),
+                })
+
     merged = RCMRowAnalysis(
         objective_no=objective.objective_no,
         rcm_id=_merge_text([row.rcm_id for row in partial_rows]) or objective.objective_no,
@@ -2693,6 +2715,7 @@ def _merge_analysis_rows(
             ignore_none=True,
         ),
         evidence=list(evidence_by_key.values()),
+        activity_points=list(activity_points_by_id.values()),
         validation_warning=_merge_text(
             [row.validation_warning for row in partial_rows]
             + frequency_review_reasons
@@ -3342,6 +3365,41 @@ def _locate_paraphrase(
     )
 
 
+def _normalize_activity_evidence_mapping(
+    analysis: RCMRootAnalysis,
+) -> RCMRootAnalysis:
+    """Assign stable evidence IDs and keep only explicit activity links."""
+    for result in analysis.results:
+        evidence_ids: set[str] = set()
+        old_to_new: dict[str, str] = {}
+        normalized_evidence: list[EvidenceReference] = []
+        for index, evidence in enumerate(result.evidence, start=1):
+            old_id = evidence.evidence_id.strip()
+            evidence_id = old_id or f"{result.objective_no}-E{index}"
+            while evidence_id in evidence_ids:
+                evidence_id = f"{result.objective_no}-E{index}"
+            evidence_ids.add(evidence_id)
+            if old_id:
+                old_to_new.setdefault(old_id, evidence_id)
+            normalized_evidence.append(evidence.model_copy(update={"evidence_id": evidence_id}))
+        result.evidence = normalized_evidence
+        valid_ids = {evidence.evidence_id for evidence in normalized_evidence}
+        points: list[ActivityPoint] = []
+        for index, point in enumerate(result.activity_points, start=1):
+            activity_id = point.activity_id.strip() or f"{result.objective_no}-A{index}"
+            evidence_links = list(dict.fromkeys(
+                old_to_new.get(evidence_id, evidence_id)
+                for evidence_id in point.evidence_ids
+                if old_to_new.get(evidence_id, evidence_id) in valid_ids
+            ))
+            points.append(point.model_copy(update={
+                "activity_id": activity_id,
+                "evidence_ids": evidence_links,
+            }))
+        result.activity_points = points
+    return analysis
+
+
 def _repair_diagnosis_contract(
     analysis: RCMRootAnalysis,
 ) -> RCMRootAnalysis:
@@ -3752,7 +3810,9 @@ def _analyze_objective_group(
     )
     if progress_callback and len(requests) > 1:
         progress_callback(95, "所有访谈分段已完成，正在合并并校验证据")
-    validated = _validate_analysis(merged, objectives, transcript)
+    validated = _normalize_activity_evidence_mapping(
+        _validate_analysis(merged, objectives, transcript)
+    )
     objective_by_id = {
         objective.objective_no: objective
         for objective in objectives

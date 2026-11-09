@@ -33,7 +33,14 @@ class RCMObjective(BaseModel):
     )
 
 
+class ActivityPoint(BaseModel):
+    activity_id: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
 class EvidenceReference(BaseModel):
+    evidence_id: str = ""
     source_id: str = Field(min_length=1)
     source_name: str = ""
     start: float = Field(ge=0)
@@ -102,6 +109,10 @@ class RCMRowAnalysis(RCMDiagnosisItem):
     is_deficiency: bool
     reference: str = Field(description="Transcript timestamps supporting the conclusion, or '无'")
     evidence: list[EvidenceReference] = Field(default_factory=list)
+    activity_points: list[ActivityPoint] = Field(
+        default_factory=list,
+        description="Explicit mapping from each control activity to evidence IDs",
+    )
     validation_warning: str = Field(
         default="",
         description="Server-generated evidence validation warning; leave empty in model output",

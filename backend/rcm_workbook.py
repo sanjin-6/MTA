@@ -343,7 +343,7 @@ def export_workpaper(
     for objective_no, result in result_by_identifier.items():
         row_number = row_by_identifier[objective_no]
         values = (
-            (layout.activity_column, _numbered_text(result.current_control_activities)),
+            (layout.activity_column, _activity_reference_text(result)),
             (layout.frequency_column, result.control_frequency),
             (layout.gap_column, result.control_gap),
             (layout.deficiency_column, result.deficiency),
@@ -477,6 +477,26 @@ def _snippet_key(text: str) -> str:
     return re.sub(r"[\s。．.；;，,、：:！!？?\"'“”‘’]+", "", text or "")
 
 
+def _activity_reference_text(result: RCMRowAnalysis) -> str:
+    if not result.activity_points:
+        return _numbered_text(result.current_control_activities)
+    evidence_by_id = {
+        evidence.evidence_id: evidence
+        for evidence in result.evidence
+        if evidence.evidence_id
+    }
+    rendered: list[str] = []
+    for point in result.activity_points:
+        evidence = [
+            evidence_by_id[evidence_id]
+            for evidence_id in point.evidence_ids
+            if evidence_id in evidence_by_id
+        ]
+        references = _reference_with_evidence(evidence)
+        rendered.append(f"{point.text.strip()} [{references}]" if references else point.text.strip())
+    return "\n".join(rendered) or _numbered_text(result.current_control_activities)
+
+
 def _source_quote_snippets(result: RCMRowAnalysis) -> str:
     snippets: list[str] = []
     seen: set[str] = set()
@@ -500,10 +520,10 @@ def _format_clock(seconds: float) -> str:
     return f"{total // 3600:02d}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
-def _reference_with_sources(result: RCMRowAnalysis) -> str:
+def _reference_with_evidence(evidence_items: list[EvidenceReference]) -> str:
     ranges_by_source: dict[str, list[tuple[float, float]]] = {}
     names_by_source: dict[str, str] = {}
-    for evidence in result.evidence:
+    for evidence in evidence_items:
         start, end = evidence.start, evidence.end
         if start > end:
             start, end = end, start
@@ -517,14 +537,10 @@ def _reference_with_sources(result: RCMRowAnalysis) -> str:
         merged: list[list[float]] = []
         for start, end in spans:
             if merged and start <= merged[-1][1] + _REFERENCE_INTERVAL_MERGE_GAP_SECONDS:
-                # Same recording, close or overlapping: fold into one span so the
-                # reviewer sees a handful of ranges instead of every snippet.
                 merged[-1][1] = max(merged[-1][1], end)
             else:
                 merged.append([start, end])
-        name = names_by_source.get(key)
-        if not name:
-            name = "录音" if key == "录音" else f"录音[{key}]"
+        name = names_by_source.get(key) or ("录音" if key == "录音" else f"录音[{key}]")
         ranges = "；".join(
             f"{_format_clock(max(0.0, start - _REFERENCE_DISPLAY_PADDING_SECONDS))}"
             f"–{_format_clock(end + _REFERENCE_DISPLAY_PADDING_SECONDS)}"
@@ -532,3 +548,7 @@ def _reference_with_sources(result: RCMRowAnalysis) -> str:
         )
         evidence_bounds.append(f"{name}：{ranges}")
     return "\n".join(evidence_bounds)
+
+
+def _reference_with_sources(result: RCMRowAnalysis) -> str:
+    return _reference_with_evidence(result.evidence)

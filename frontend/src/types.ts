@@ -63,13 +63,21 @@ export interface RCMRowAnalysis {
   is_deficiency: boolean;
   reference: string;
   evidence: EvidenceReference[];
+  activity_points?: ActivityPoint[];
   validation_warning?: string;
   evidence_review_warning?: string;
   manual_review_override?: boolean;
   manual_review_note?: string;
 }
 
+export interface ActivityPoint {
+  activity_id: string;
+  text: string;
+  evidence_ids: string[];
+}
+
 export interface EvidenceReference {
+  evidence_id?: string;
   source_id: string;
   source_name?: string;
   start: number;
