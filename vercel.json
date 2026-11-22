@@ -1,16 +1,20 @@
 {
   "version": 2,
   "buildCommand": "npm --prefix frontend ci && npm --prefix frontend run build",
-  "builds": [
-    {
-      "src": "backend/main.py",
-      "use": "@vercel/python"
+  "outputDirectory": "frontend/dist",
+  "functions": {
+    "backend/main.py": {
+      "includeFiles": "frontend/dist/**"
     }
-  ],
-  "routes": [
-    {
-      "src": "/(.*)",
-      "dest": "backend/main.py"
-    }
+  },
+  "rewrites": [
+    { "source": "/health", "destination": "/backend/main.py" },
+    { "source": "/rcm/:path*", "destination": "/backend/main.py" },
+    { "source": "/jobs/:path*", "destination": "/backend/main.py" },
+    { "source": "/audio/:path*", "destination": "/backend/main.py" },
+    { "source": "/analyze/:path*", "destination": "/backend/main.py" },
+    { "source": "/export/:path*", "destination": "/backend/main.py" },
+    { "source": "/transcript/:path*", "destination": "/backend/main.py" },
+    { "source": "/voiceprints/:path*", "destination": "/backend/main.py" }
   ]
 }
