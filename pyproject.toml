@@ -1,2 +1,2 @@
 [tool.vercel]
-entrypoint = "后端.main:app"
+entrypoint = "backend.main:app"
