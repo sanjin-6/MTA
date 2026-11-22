@@ -59,21 +59,8 @@ def _configure_logging() -> None:
     root = logging.getLogger()
     if getattr(root, "_mta_file_handler", None) is not None:
         return
-    try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        logging.basicConfig(level=level)
-        return
     root.setLevel(level)
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    file_handler = RotatingFileHandler(
-        LOG_FILE,
-        maxBytes=int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024))),
-        backupCount=int(os.getenv("LOG_BACKUP_COUNT", "5")),
-        encoding="utf-8",
-    )
-    file_handler.setFormatter(formatter)
-    root.addHandler(file_handler)
     if not any(
         isinstance(handler, logging.StreamHandler)
         and not isinstance(handler, RotatingFileHandler)
@@ -82,6 +69,23 @@ def _configure_logging() -> None:
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(formatter)
         root.addHandler(stream_handler)
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=int(os.getenv("LOG_MAX_BYTES", str(10 * 1024 * 1024))),
+            backupCount=int(os.getenv("LOG_BACKUP_COUNT", "5")),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        root.warning(
+            "File logging unavailable at %s; continuing with console logging: %s",
+            LOG_FILE,
+            exc,
+        )
+        return
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
     # Mark configured run so duplicate imports (e.g. in tests) do not add handlers again.
     try:
         setattr(root, "_mta_file_handler", file_handler)
